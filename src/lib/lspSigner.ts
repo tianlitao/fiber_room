@@ -91,6 +91,7 @@ export interface DepositProgress {
 
 export class LspSignerManager {
   private wasm: WasmLspSignerInstance | null = null
+  private initPromise: Promise<{ tenantId: string; rootKeyHex: string; token: string }> | null = null
   private wasmQueue: Promise<unknown> = Promise.resolve()
   private ws: WebSocket | null = null
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -161,42 +162,70 @@ export class LspSignerManager {
     rootKeyHex: string
     token: string
   }> {
-    if (!this.wasm) {
-      // Dynamic import of compiled wasm-bindgen output
-      const mod = await import('../wasm/fiber_lsp_wasm')
-      await mod.default()
-      const [rootKey, storeJson, sessionJson, savedToken, savedPreimages] = await Promise.all([
-        idbGet(KEY_ROOT),
-        idbGet(KEY_STORE),
-        idbGet(KEY_SESSION),
-        idbGet(KEY_TOKEN),
-        idbGet(KEY_INBOUND_PREIMAGES),
-      ])
-      if (savedPreimages) {
+    if (this.wasm) {
+      return {
+        tenantId: this.wasm.tenant_id(),
+        rootKeyHex: this.wasm.root_key_hex(),
+        token: this.token,
+      }
+    }
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
         try {
-          const parsed = JSON.parse(savedPreimages) as Record<string, string>
-          for (const [k, v] of Object.entries(parsed)) {
-            this.inboundPreimages.set(k.toLowerCase(), v)
+          const mod = await import('../wasm/fiber_lsp_wasm')
+          await mod.default()
+          const [rootKey, storeJson, sessionJson, savedToken, savedPreimages] = await Promise.all([
+            idbGet(KEY_ROOT),
+            idbGet(KEY_STORE),
+            idbGet(KEY_SESSION),
+            idbGet(KEY_TOKEN),
+            idbGet(KEY_INBOUND_PREIMAGES),
+          ])
+          if (savedPreimages) {
+            try {
+              const parsed = JSON.parse(savedPreimages) as Record<string, string>
+              for (const [k, v] of Object.entries(parsed)) {
+                this.inboundPreimages.set(k.toLowerCase(), v)
+              }
+            } catch {
+              // ignore malformed saved map
+            }
           }
-        } catch {
-          // ignore malformed saved map
+          const hasValidStore = Boolean(rootKey && storeJson && storeJson.trim() !== '{}' && storeJson.trim() !== '')
+          try {
+            this.wasm = (await mod.WasmLspSigner.create_or_open(
+              hasValidStore ? rootKey! : undefined,
+              hasValidStore ? storeJson! : undefined,
+              hasValidStore ? (sessionJson ?? undefined) : undefined,
+            )) as unknown as WasmLspSignerInstance
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            if (msg.includes('signer store is not initialized')) {
+              this.wasm = (await mod.WasmLspSigner.create_or_open(
+                undefined,
+                undefined,
+                undefined,
+              )) as unknown as WasmLspSignerInstance
+            } else {
+              throw err
+            }
+          }
+          if (savedToken && !this.token) {
+            this.token = savedToken
+          }
+          await this.persist()
+          return {
+            tenantId: this.wasm.tenant_id(),
+            rootKeyHex: this.wasm.root_key_hex(),
+            token: this.token,
+          }
+        } catch (err) {
+          this.initPromise = null
+          throw err
         }
-      }
-      this.wasm = (await mod.WasmLspSigner.create_or_open(
-        rootKey ?? undefined,
-        storeJson ?? undefined,
-        sessionJson ?? undefined,
-      )) as unknown as WasmLspSignerInstance
-      if (savedToken) {
-        this.token = savedToken
-      }
-      await this.persist()
+      })()
     }
-    return {
-      tenantId: this.wasm.tenant_id(),
-      rootKeyHex: this.wasm.root_key_hex(),
-      token: this.token,
-    }
+    return this.initPromise
   }
 
   /** Register (or refresh) this browser's non-custodial RootSigner with the Fiber Hosted LSP. */
