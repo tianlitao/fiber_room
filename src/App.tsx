@@ -290,14 +290,19 @@ export default function App() {
     if (!fiberConfig.biscuitToken) return
     lspSignerRef.current
       ?.ensureInitialized()
-      .then(() => lspSignerRef.current?.startSigningSubscription())
+      .then(({ tenantId: activeTid }) => {
+        const savedTid = localStorage.getItem('fiberroom_tenant_id')
+        if (savedTid && activeTid && savedTid !== activeTid) {
+          // Local IndexedDB signer was reset; clear mismatched old tenant token
+          localStorage.removeItem('fiberroom_tenant_id')
+          setTenantId('')
+          setFiberConfig((c) => ({ ...c, biscuitToken: '', nodeLabel: '' }))
+          return
+        }
+        lspSignerRef.current?.startSigningSubscription()
+      })
       .catch(() => {})
-    const connectedRooms = Object.values(roomStates).sort(
-    (a, b) => b.lastActivityAt - a.lastActivityAt,
-  )
-  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
-
-  return () => {
+    return () => {
       lspSignerRef.current?.stop()
     }
   }, [fiberConfig.biscuitToken])
