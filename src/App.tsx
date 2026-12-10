@@ -15,11 +15,13 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Smile,
   Sparkles,
   Trash2,
   Unlock,
   Users,
   Wallet,
+  X,
   Zap,
 } from 'lucide-react'
 import {
@@ -65,6 +67,48 @@ interface SavedGuestKey {
   roomKeyBase64: string
   title?: string
   updatedAt: number
+}
+
+interface RoomSessionState {
+  roomId: string
+  isHost: boolean
+  displayName: string
+  meta: RoomMeta | null
+  unlocked: boolean
+  peers: string[]
+  messages: DecryptedChatMessage[]
+  auditLogs: AuditLogEntry[]
+  ticketInvoice: {
+    invoiceAddress: string
+    paymentHash: string
+    ticketPriceCkb: number
+  } | null
+  requestingTicket: boolean
+  payingTicket: boolean
+  unreadCount: number
+  lastMessagePreview: string
+  lastActivityAt: number
+}
+
+const EMOJI_GROUPS: Array<{ label: string; emojis: string[] }> = [
+  {
+    label: 'Crypto & Fiber',
+    emojis: ['⚡', '🔥', '🚀', '💎', '🪙', '💰', '🔒', '🔓', '🛡️', '🌐', '📈', '🧠'],
+  },
+  {
+    label: 'Faces',
+    emojis: ['😀', '😂', '🥹', '😍', '😎', '🤔', '🤯', '🫡', '😅', '😭', '🥳', '👀'],
+  },
+  {
+    label: 'Gestures',
+    emojis: ['👍', '👏', '🙌', '🤝', '🫶', '🙏', '💯', '🎉', '❤️', '✨', '🎯', '✅'],
+  },
+]
+
+function isEmojiOnly(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 16) return false
+  return /^(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}|\uFE0F|\u200D|\s)+$/u.test(trimmed)
 }
 
 const HOSTED_ROOMS_KEY = 'fiberroom_hosted_rooms'
@@ -166,31 +210,45 @@ export default function App() {
   const [hostedRooms, setHostedRooms] = useState<SavedHostedRoom[]>(loadHostedRooms)
   const [guestKeys, setGuestKeys] = useState<Record<string, SavedGuestKey>>(loadGuestKeys)
 
-  // Active room state
-  const roomRef = useRef<FiberP2PRoom | null>(null)
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null)
-  const [isHost, setIsHost] = useState(false)
-  const [roomMeta, setRoomMeta] = useState<RoomMeta | null>(null)
-  const [unlocked, setUnlocked] = useState(false)
-  const [peers, setPeers] = useState<string[]>([])
-  const [messages, setMessages] = useState<DecryptedChatMessage[]>([])
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([])
+  // Multi-room sessions (simultaneous WeChat-style live rooms)
+  const roomsRef = useRef<Map<string, FiberP2PRoom>>(new Map())
+  const [roomStates, setRoomStates] = useState<Record<string, RoomSessionState>>({})
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null)
+  const selectedRoomIdRef = useRef<string | null>(null)
+  selectedRoomIdRef.current = selectedRoomId
+
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
 
-  // Ticket payment state (for Guest)
-  const [ticketInvoice, setTicketInvoice] = useState<{
-    invoiceAddress: string
-    paymentHash: string
-    ticketPriceCkb: number
-  } | null>(null)
-  const [payingTicket, setPayingTicket] = useState(false)
-  const [requestingTicket, setRequestingTicket] = useState(false)
-
-  // Chat composer
+  // Chat composer & emoji picker state
   const [draft, setDraft] = useState('')
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [tippingMsgId, setTippingMsgId] = useState<string | null>(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const composerInputRef = useRef<HTMLInputElement>(null)
+
+  const activeSession = selectedRoomId ? roomStates[selectedRoomId] ?? null : null
+  const activeRoomId = activeSession?.roomId ?? null
+  const isHost = activeSession?.isHost ?? false
+  const roomMeta = activeSession?.meta ?? null
+  const unlocked = activeSession?.unlocked ?? false
+  const peers = activeSession?.peers ?? []
+  const messages = activeSession?.messages ?? []
+  const auditLogs = activeSession?.auditLogs ?? []
+  const ticketInvoice = activeSession?.ticketInvoice ?? null
+  const requestingTicket = activeSession?.requestingTicket ?? false
+  const payingTicket = activeSession?.payingTicket ?? false
+
+  const updateRoomState = (
+    roomId: string,
+    updater: (prev: RoomSessionState) => RoomSessionState,
+  ) => {
+    setRoomStates((prev) => {
+      const cur = prev[roomId]
+      if (!cur) return prev
+      return { ...prev, [roomId]: updater(cur) }
+    })
+  }
 
   useEffect(() => {
     fiberClient.updateConfig(fiberConfig)
@@ -210,7 +268,12 @@ export default function App() {
       ?.ensureInitialized()
       .then(() => lspSignerRef.current?.startSigningSubscription())
       .catch(() => {})
-    return () => {
+    const connectedRooms = Object.values(roomStates).sort(
+    (a, b) => b.lastActivityAt - a.lastActivityAt,
+  )
+  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
+
+  return () => {
       lspSignerRef.current?.stop()
     }
   }, [fiberConfig.biscuitToken])
@@ -230,7 +293,12 @@ export default function App() {
         setCkbBalance(ccc.fixedPointToString(bal))
       })
       .catch(() => {})
-    return () => {
+    const connectedRooms = Object.values(roomStates).sort(
+    (a, b) => b.lastActivityAt - a.lastActivityAt,
+  )
+  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
+
+  return () => {
       cancelled = true
     }
   }, [cccSigner])
@@ -341,11 +409,14 @@ export default function App() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+  }, [messages.length, selectedRoomId])
 
   useEffect(() => {
     return () => {
-      roomRef.current?.leave()
+      for (const room of roomsRef.current.values()) {
+        room.leave()
+      }
+      roomsRef.current.clear()
     }
   }, [])
 
@@ -383,7 +454,46 @@ export default function App() {
     })
   }
 
-  const startRoom = async (asHost: boolean, resumeHosted?: SavedHostedRoom) => {
+  const updateGuestKeyTitleLocal = (roomIdToSave: string, title: string) => {
+    setGuestKeys((prev) => {
+      const existing = prev[roomIdToSave]
+      if (!existing || existing.title === title) return prev
+      const next = {
+        ...prev,
+        [roomIdToSave]: { ...existing, title },
+      }
+      localStorage.setItem(GUEST_KEYS_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  const destroyGuestKeyLocal = (roomIdToRemove: string) => {
+    setGuestKeys((prev) => {
+      const next = { ...prev }
+      delete next[roomIdToRemove]
+      localStorage.setItem(GUEST_KEYS_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  const selectRoom = (roomId: string | null) => {
+    setSelectedRoomId(roomId)
+    setShowEmojiPicker(false)
+    const url = new URL(window.location.href)
+    if (roomId) {
+      url.searchParams.set('room', roomId)
+      updateRoomState(roomId, (cur) => ({ ...cur, unreadCount: 0 }))
+    } else {
+      url.searchParams.delete('room')
+    }
+    window.history.replaceState({}, '', url.toString())
+  }
+
+  const startRoom = async (
+    asHost: boolean,
+    resumeHosted?: SavedHostedRoom,
+    joinRoomIdOverride?: string,
+  ) => {
     setErrorBanner(null)
     if (asHost && !isFiberReady) {
       setShowSettings(true)
@@ -396,7 +506,7 @@ export default function App() {
     }
     const targetRoomId = asHost
       ? resumeHosted?.roomId || generateRoomSlug()
-      : joinRoomId.trim()
+      : (joinRoomIdOverride ?? joinRoomId).trim()
     if (!targetRoomId) {
       setErrorBanner('Please enter a Room ID or paste an invite link.')
       return
@@ -405,25 +515,37 @@ export default function App() {
       ? new URL(targetRoomId).searchParams.get('room') || targetRoomId
       : targetRoomId
 
+    // If already connected to this room, just switch focus to it
+    if (roomsRef.current.has(cleanId)) {
+      selectRoom(cleanId)
+      return
+    }
+
     const effectiveTitle = resumeHosted?.title || roomTitle.trim() || 'Private Fiber Room'
     const effectiveDesc = resumeHosted?.description ?? roomDesc.trim()
     const effectivePrice =
       resumeHosted?.ticketPriceCkb ?? Math.max(0.01, parseFloat(ticketPriceCkb) || 1)
     const effectiveName = resumeHosted?.hostName || displayName.trim() || (asHost ? 'Host' : 'Guest')
 
-    roomRef.current?.leave()
-    setMessages([])
-    setAuditLogs([])
-    setPeers([])
-    setRoomMeta(null)
-    setTicketInvoice(null)
-    setUnlocked(false)
-    setIsHost(asHost)
-    setActiveRoomId(cleanId)
+    const initialSession: RoomSessionState = {
+      roomId: cleanId,
+      isHost: asHost,
+      displayName: effectiveName,
+      meta: null,
+      unlocked: false,
+      peers: [],
+      messages: [],
+      auditLogs: [],
+      ticketInvoice: null,
+      requestingTicket: false,
+      payingTicket: false,
+      unreadCount: 0,
+      lastMessagePreview: asHost ? 'Room live · waiting for guests' : 'Connecting…',
+      lastActivityAt: Date.now(),
+    }
 
-    const url = new URL(window.location.href)
-    url.searchParams.set('room', cleanId)
-    window.history.replaceState({}, '', url.toString())
+    setRoomStates((prev) => ({ ...prev, [cleanId]: initialSession }))
+    selectRoom(cleanId)
 
     const p2p = new FiberP2PRoom({
       roomId: cleanId,
@@ -431,19 +553,35 @@ export default function App() {
       displayName: effectiveName,
       fiber: fiberClient,
       callbacks: {
-        onPeersChange: (p) => setPeers(p),
-        onRoomMeta: (meta) => setRoomMeta(meta),
-        onTicketInvoice: (inv) => {
-          setRequestingTicket(false)
-          setTicketInvoice({
-            invoiceAddress: inv.invoiceAddress,
-            paymentHash: inv.paymentHash,
-            ticketPriceCkb: inv.ticketPriceCkb,
-          })
+        onPeersChange: (p) => updateRoomState(cleanId, (cur) => ({ ...cur, peers: p })),
+        onRoomMeta: (meta) => {
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            meta,
+            lastMessagePreview:
+              cur.messages.length === 0 ? `${meta.ticketPriceCkb} CKB ticket` : cur.lastMessagePreview,
+          }))
+          if (!asHost && meta.title) {
+            updateGuestKeyTitleLocal(cleanId, meta.title)
+          }
         },
+        onTicketInvoice: (inv) =>
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            requestingTicket: false,
+            ticketInvoice: {
+              invoiceAddress: inv.invoiceAddress,
+              paymentHash: inv.paymentHash,
+              ticketPriceCkb: inv.ticketPriceCkb,
+            },
+          })),
         onUnlocked: (roomKeyBase64) => {
-          setUnlocked(true)
-          setPayingTicket(false)
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            unlocked: true,
+            payingTicket: false,
+            lastMessagePreview: cur.messages.length === 0 ? 'Unlocked · E2E encrypted' : cur.lastMessagePreview,
+          }))
           if (asHost) {
             saveHostedRoomLocal({
               roomId: cleanId,
@@ -459,12 +597,21 @@ export default function App() {
           }
         },
         onMessage: (msg) =>
-          setMessages((prev) =>
-            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg],
-          ),
+          updateRoomState(cleanId, (cur) => {
+            if (cur.messages.some((m) => m.id === msg.id)) return cur
+            const isBackground = selectedRoomIdRef.current !== cleanId
+            return {
+              ...cur,
+              messages: [...cur.messages, msg],
+              unreadCount: isBackground ? cur.unreadCount + 1 : 0,
+              lastMessagePreview: `${msg.senderName}: ${msg.text}`,
+              lastActivityAt: msg.sentAt || Date.now(),
+            }
+          }),
         onTipReceived: (receipt) =>
-          setMessages((prev) =>
-            prev.map((m) =>
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            messages: cur.messages.map((m) =>
               m.id === receipt.msgId
                 ? {
                     ...m,
@@ -473,14 +620,17 @@ export default function App() {
                   }
                 : m,
             ),
-          ),
+          })),
         onAudit: (entry) =>
-          setAuditLogs((prev) => [entry, ...prev].slice(0, 60)),
-        onError: (err) => setErrorBanner(err),
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            auditLogs: [entry, ...cur.auditLogs].slice(0, 60),
+          })),
+        onError: (err) => setErrorBanner(`[#${cleanId}] ${err}`),
       },
     })
 
-    roomRef.current = p2p
+    roomsRef.current.set(cleanId, p2p)
     const cachedGuestKey = !asHost ? guestKeys[cleanId]?.roomKeyBase64 : undefined
     await p2p.init(
       asHost
@@ -495,22 +645,33 @@ export default function App() {
     )
   }
 
+  const leaveRoom = (roomIdToLeave: string) => {
+    const inst = roomsRef.current.get(roomIdToLeave)
+    inst?.leave()
+    roomsRef.current.delete(roomIdToLeave)
+    setRoomStates((prev) => {
+      const next = { ...prev }
+      delete next[roomIdToLeave]
+      if (selectedRoomIdRef.current === roomIdToLeave) {
+        const remaining = Object.keys(next)
+        selectRoom(remaining.length > 0 ? remaining[0] : null)
+      }
+      return next
+    })
+  }
+
   const handleLeave = () => {
-    roomRef.current?.leave()
-    roomRef.current = null
-    setActiveRoomId(null)
-    setUnlocked(false)
-    setRoomMeta(null)
-    setTicketInvoice(null)
-    const url = new URL(window.location.href)
-    url.searchParams.delete('room')
-    window.history.replaceState({}, '', url.toString())
+    if (!selectedRoomId) return
+    leaveRoom(selectedRoomId)
   }
 
   const handleRequestTicket = () => {
+    if (!selectedRoomId) return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
     setErrorBanner(null)
-    setRequestingTicket(true)
-    roomRef.current?.requestTicket()
+    updateRoomState(selectedRoomId, (cur) => ({ ...cur, requestingTicket: true }))
+    p2p.requestTicket()
   }
 
   const handleActivateInbound = async () => {
@@ -547,14 +708,15 @@ export default function App() {
   }
 
   const handlePayTicket = async () => {
-    if (!ticketInvoice) return
+    if (!ticketInvoice || !selectedRoomId) return
+    const targetRoom = selectedRoomId
     if (!isFiberReady) {
       setShowSettings(true)
       setErrorBanner('Connect Fiber LSP and deposit CKB to pay via channel, or scan the QR code with an external Fiber wallet.')
       return
     }
     setErrorBanner(null)
-    setPayingTicket(true)
+    updateRoomState(targetRoom, (cur) => ({ ...cur, payingTicket: true }))
     try {
       const res = await fiberClient.payInvoice(
         ticketInvoice.invoiceAddress,
@@ -562,37 +724,47 @@ export default function App() {
       )
       if (res.status === 'Failed') {
         setErrorBanner(res.failedError || 'Fiber payment failed (check if Host has inbound receive capacity)')
-        setPayingTicket(false)
+        updateRoomState(targetRoom, (cur) => ({ ...cur, payingTicket: false }))
       } else if (res.status !== 'Success') {
         setErrorBanner(`Payment still ${res.status}. Ensure both Host and Guest tabs are open for channel signing.`)
-        setPayingTicket(false)
+        updateRoomState(targetRoom, (cur) => ({ ...cur, payingTicket: false }))
       } else {
         fiberClient.getStatus().then(setNodeStatus)
       }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
-      setPayingTicket(false)
+      updateRoomState(targetRoom, (cur) => ({ ...cur, payingTicket: false }))
     }
   }
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault()
     const text = draft.trim()
-    if (!text || !roomRef.current) return
+    if (!text || !selectedRoomId) return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
     try {
-      await roomRef.current.sendMessage(text)
+      await p2p.sendMessage(text)
       setDraft('')
+      setShowEmojiPicker(false)
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     }
   }
 
+  const handleInsertEmoji = (emoji: string) => {
+    setDraft((prev) => prev + emoji)
+    composerInputRef.current?.focus()
+  }
+
   const handleTip = async (msg: DecryptedChatMessage) => {
-    if (!roomRef.current || msg.senderPeerId === 'me' || msg.senderPeerId === 'peer') return
+    if (!selectedRoomId || msg.senderPeerId === 'me' || msg.senderPeerId === 'peer') return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
     setTippingMsgId(msg.id)
     setErrorBanner(null)
     try {
-      await roomRef.current.tipMessage(msg.id, msg.senderPeerId, 0.1)
+      await p2p.tipMessage(msg.id, msg.senderPeerId, 0.1)
       fiberClient.getStatus().then(setNodeStatus)
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err))
@@ -608,6 +780,17 @@ export default function App() {
     setCopiedLink(true)
     setTimeout(() => setCopiedLink(false), 2000)
   }
+
+  const connectedRooms = Object.values(roomStates).sort(
+    (a, b) => b.lastActivityAt - a.lastActivityAt,
+  )
+  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
+  const hostedIdSet = new Set(hostedRooms.map((r) => r.roomId))
+  const savedJoinedRooms = Object.entries(guestKeys)
+    .filter(([rid]) => !hostedIdSet.has(rid))
+    .map(([roomId, info]) => ({ roomId, ...info }))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const offlineJoinedRooms = savedJoinedRooms.filter((r) => !roomStates[r.roomId])
 
   return (
     <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
@@ -673,9 +856,166 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content */}
+      {/* Main Content with WeChat-style Multi-Room Sidebar */}
+      <div className="flex-1 flex min-h-0">
+        {connectedRooms.length > 0 && (
+          <aside className="w-60 md:w-64 shrink-0 border-r border-zinc-800/80 bg-zinc-950 flex flex-col max-h-[calc(100vh-3.5rem)]">
+            <div className="px-3 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-300">
+                Rooms ({connectedRooms.length})
+              </span>
+              <button
+                onClick={() => selectRoom(null)}
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer ${
+                  selectedRoomId === null
+                    ? 'bg-emerald-500 text-zinc-950'
+                    : 'bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-emerald-300'
+                }`}
+                title="Create or join another room without leaving current rooms"
+              >
+                <Plus className="w-3 h-3" />
+                New / Join
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {connectedRooms.map((r) => {
+                const isSelected = r.roomId === selectedRoomId
+                return (
+                  <div
+                    key={r.roomId}
+                    onClick={() => selectRoom(r.roomId)}
+                    className={`group relative rounded-xl px-2.5 py-2.5 cursor-pointer transition border ${
+                      isSelected
+                        ? 'bg-emerald-500/15 border-emerald-500/35'
+                        : 'bg-zinc-900/40 hover:bg-zinc-900 border-transparent hover:border-zinc-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            r.unlocked ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="text-xs font-medium text-zinc-100 truncate">
+                          {r.meta?.title || `#${r.roomId}`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {r.unreadCount > 0 && (
+                          <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-500 text-zinc-950 font-bold text-[10px] flex items-center justify-center">
+                            {r.unreadCount > 99 ? '99+' : r.unreadCount}
+                          </span>
+                        )}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            leaveRoom(r.roomId)
+                          }}
+                          title="Leave this room"
+                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-300 transition cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
+                      <span className="text-zinc-500 truncate">
+                        {r.lastMessagePreview}
+                      </span>
+                      <span className="shrink-0 font-mono text-zinc-500 flex items-center gap-1">
+                        {r.isHost && (
+                          <span className="text-emerald-400">HOST</span>
+                        )}
+                        {!r.unlocked && !r.isHost && (
+                          <span className="text-amber-400">LOCKED</span>
+                        )}
+                        <span>· {r.peers.length + 1}</span>
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+
+              {offlineHostedRooms.length > 0 && (
+                <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1">
+                  <div className="px-2 text-[10px] font-mono uppercase text-zinc-500">
+                    Offline Hosted
+                  </div>
+                  {offlineHostedRooms.map((r) => (
+                    <div
+                      key={r.roomId}
+                      className="rounded-xl px-2.5 py-2 bg-zinc-900/30 border border-zinc-800/60 flex items-center justify-between gap-1.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-zinc-300 truncate">{r.title}</div>
+                        <div className="text-[10px] font-mono text-zinc-500 truncate">
+                          #{r.roomId}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => startRoom(true, r)}
+                          className="px-2 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[10px] font-medium cursor-pointer"
+                        >
+                          Resume
+                        </button>
+                        <button
+                          onClick={() => destroyHostedRoomLocal(r.roomId)}
+                          title="Burn local roomKey"
+                          className="p-1 rounded-md hover:bg-red-500/20 text-zinc-500 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {offlineJoinedRooms.length > 0 && (
+                <div className="pt-3 mt-2 border-t border-zinc-800/70 space-y-1">
+                  <div className="px-2 text-[10px] font-mono uppercase text-zinc-500">
+                    Offline Joined
+                  </div>
+                  {offlineJoinedRooms.map((r) => (
+                    <div
+                      key={r.roomId}
+                      className="rounded-xl px-2.5 py-2 bg-zinc-900/30 border border-zinc-800/60 flex items-center justify-between gap-1.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-zinc-300 truncate">
+                          {r.title || `Room #${r.roomId}`}
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-500 truncate">
+                          #{r.roomId}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => startRoom(false, undefined, r.roomId)}
+                          className="px-2 py-1 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-[10px] font-medium cursor-pointer"
+                        >
+                          Rejoin
+                        </button>
+                        <button
+                          onClick={() => destroyGuestKeyLocal(r.roomId)}
+                          title="Burn local roomKey"
+                          className="p-1 rounded-md hover:bg-red-500/20 text-zinc-500 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+
       {!activeRoomId ? (
-        <main className="flex-1 flex items-center justify-center p-4 md:p-8">
+        <main className="flex-1 flex items-center justify-center p-4 md:p-8 overflow-y-auto">
           <div className="w-full max-w-4xl grid md:grid-cols-5 gap-6 items-start">
             {/* Left Value Prop */}
             <div className="md:col-span-2 space-y-5 pt-2">
@@ -698,7 +1038,7 @@ export default function App() {
                   <Lock className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                   <span>
                     <strong className="text-zinc-200">Zero server storage:</strong>{' '}
-                    Messages travel directly browser-to-browser via WebRTC (Trystero).
+                    Messages are encrypted end-to-end with AES-256-GCM; relay sees only ciphertext.
                   </span>
                 </div>
                 <div className="flex items-start gap-2.5">
@@ -913,14 +1253,57 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {savedJoinedRooms.length > 0 && (
+                <div className="mt-5 pt-4 border-t border-zinc-800/80 space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-300 flex items-center gap-1.5">
+                      <Unlock className="w-3.5 h-3.5 text-sky-400" />
+                      My Joined Rooms (Paid · Local Key)
+                    </span>
+                    <span className="text-zinc-500 font-mono">No Re-payment</span>
+                  </div>
+                  <div className="space-y-2">
+                    {savedJoinedRooms.map((r) => (
+                      <div
+                        key={r.roomId}
+                        className="rounded-xl bg-zinc-950/90 border border-zinc-800 px-3 py-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-zinc-100 truncate">
+                            {r.title || `Room #${r.roomId}`}
+                          </div>
+                          <div className="text-[10px] font-mono text-zinc-500 truncate">
+                            #{r.roomId} · Unlocked
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => startRoom(false, undefined, r.roomId)}
+                            className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/35 text-sky-300 text-[11px] font-medium transition cursor-pointer"
+                          >
+                            Rejoin
+                          </button>
+                          <button
+                            onClick={() => destroyGuestKeyLocal(r.roomId)}
+                            title="Permanently burn local roomKey"
+                            className="p-1.5 rounded-lg bg-zinc-900 hover:bg-red-500/20 border border-zinc-800 hover:border-red-500/35 text-zinc-400 hover:text-red-300 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </main>
       ) : (
         /* Active Room Layout */
-        <main className="flex-1 grid lg:grid-cols-12 min-h-0">
+        <main className="flex-1 flex min-w-0 min-h-0">
           {/* Chat Column */}
-          <section className="lg:col-span-8 flex flex-col border-r border-zinc-800/80 min-h-[calc(100vh-3.5rem)]">
+          <section className="flex-1 flex flex-col min-w-0 border-r border-zinc-800/80 h-[calc(100vh-3.5rem)]">
             {/* Room Header */}
             <div className="px-5 py-3.5 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 bg-zinc-900/30">
               <div>
@@ -940,7 +1323,7 @@ export default function App() {
                   )}
                 </div>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  {roomMeta?.description || 'Connecting to host via Nostr WebRTC relays…'}
+                  {roomMeta?.description || 'Connecting via zero-knowledge encrypted relay…'}
                 </p>
               </div>
 
@@ -1061,7 +1444,12 @@ export default function App() {
                   )}
                   {messages.map((m) => {
                     const mine = m.senderPeerId === 'me'
-                    return (
+                    const connectedRooms = Object.values(roomStates).sort(
+    (a, b) => b.lastActivityAt - a.lastActivityAt,
+  )
+  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
+
+  return (
                       <div
                         key={m.id}
                         className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
@@ -1081,7 +1469,15 @@ export default function App() {
                               : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-tl-sm'
                           }`}
                         >
-                          <div>{m.text}</div>
+                          <div
+                            className={
+                              isEmojiOnly(m.text)
+                                ? 'text-2xl leading-snug tracking-wide'
+                                : 'whitespace-pre-wrap break-words'
+                            }
+                          >
+                            {m.text}
+                          </div>
                           <div className="mt-1.5 flex items-center justify-between gap-3">
                             {m.tipCount > 0 ? (
                               <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded-full">
@@ -1110,32 +1506,80 @@ export default function App() {
                   <div ref={messagesEndRef} />
                 </div>
 
-                {/* Composer */}
-                <form
-                  onSubmit={handleSend}
-                  className="p-4 border-t border-zinc-800/80 bg-zinc-950 flex items-center gap-2"
-                >
-                  <input
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder="Write an end-to-end encrypted message…"
-                    className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!draft.trim()}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold text-sm flex items-center gap-1.5 transition cursor-pointer"
+                {/* Composer with Emoji Picker */}
+                <div className="relative border-t border-zinc-800/80 bg-zinc-950">
+                  {showEmojiPicker && (
+                    <div className="absolute bottom-full left-4 mb-2 w-72 rounded-2xl border border-zinc-800 bg-zinc-900/95 backdrop-blur shadow-2xl p-3 space-y-2.5 z-30">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span className="font-medium">Quick Emojis</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowEmojiPicker(false)}
+                          className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {EMOJI_GROUPS.map((group) => (
+                        <div key={group.label} className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase text-zinc-500">
+                            {group.label}
+                          </div>
+                          <div className="grid grid-cols-6 gap-1">
+                            {group.emojis.map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                onClick={() => handleInsertEmoji(emoji)}
+                                className="h-8 rounded-lg hover:bg-zinc-800 flex items-center justify-center text-lg transition cursor-pointer"
+                              >
+                                {emoji}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <form
+                    onSubmit={handleSend}
+                    className="p-4 flex items-center gap-2"
                   >
-                    <Send className="w-4 h-4" />
-                    Send
-                  </button>
-                </form>
+                    <button
+                      type="button"
+                      onClick={() => setShowEmojiPicker((v) => !v)}
+                      title="Insert emoji"
+                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                        showEmojiPicker
+                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                          : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      <Smile className="w-4 h-4" />
+                    </button>
+                    <input
+                      ref={composerInputRef}
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      placeholder="Write an end-to-end encrypted message…"
+                      className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!draft.trim()}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold text-sm flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <Send className="w-4 h-4" />
+                      Send
+                    </button>
+                  </form>
+                </div>
               </>
             )}
           </section>
 
           {/* Right Sidebar: Live Privacy & Fiber Payment Audit */}
-          <aside className="lg:col-span-4 bg-zinc-900/20 flex flex-col max-h-[calc(100vh-3.5rem)]">
+          <aside className="hidden xl:flex xl:w-80 shrink-0 bg-zinc-900/20 flex-col h-[calc(100vh-3.5rem)]">
             <div className="px-4 py-3.5 border-b border-zinc-800/80 flex items-center justify-between">
               <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
@@ -1180,6 +1624,7 @@ export default function App() {
           </aside>
         </main>
       )}
+      </div>
 
       {/* Fiber LSP Settings Modal */}
       {showSettings && (
