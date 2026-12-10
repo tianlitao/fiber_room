@@ -254,9 +254,8 @@ export class FiberClient {
     }
 
     if (current.status === 'Success') {
-      // Trigger one quick settlement poll in case WS RemoveTlc hasn't finished yet
-      await this.authorizer?.pollChannelSigningOnce().catch(() => {})
-      await new Promise((r) => setTimeout(r, 150))
+      // Let WS channel_signing finish RemoveTlc asynchronously without blocking UI
+      void this.authorizer?.pollChannelSigningOnce().catch(() => {})
     }
 
     return {

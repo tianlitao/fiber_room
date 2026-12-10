@@ -104,6 +104,7 @@ export class LspSignerManager {
   private inboundPreimages = new Map<string, string>()
   private outboundPaymentHashes = new Set<string>()
   private closingChannelFeeRates = new Map<string, number>()
+  private cachedChannelIds: string[] = []
 
   constructor(opts: {
     rpcUrl: string
@@ -267,46 +268,72 @@ export class LspSignerManager {
       payment_preimage?: string | null
       status: string
     }
-    const payments: PaymentRow[] = []
-    try {
-      const listRes = await this.tenantRpc<{ payments?: PaymentRow[] }>('list_payments', [
-        { limit: '0x32' },
-      ])
-      if (Array.isArray(listRes?.payments)) {
-        payments.push(...listRes.payments)
-      }
-    } catch {
-      // Fallback: query individually tracked outbound payment hashes
-      for (const hash of this.outboundPaymentHashes) {
-        try {
-          const p = await this.tenantRpc<PaymentRow>('get_payment', [{ payment_hash: hash }])
-          if (p?.payment_hash) payments.push(p)
-        } catch {
-          // ignore
-        }
-      }
-    }
-
     const activeHashesInNewCommitment = new Set(
       this.extractPendingTlcs(statusObj).map((t) => t.payment_hash.toLowerCase()),
     )
 
-    // Only authorize fulfillment for inbound invoices that have actually been Received/Paid
-    // (never flip an Open invoice to Fulfill before its inbound TLC arrives!).
-    const readyInboundToFulfill: Array<[string, string]> = []
-    for (const [hash, preimage] of this.inboundPreimages.entries()) {
-      if (activeHashesInNewCommitment.has(hash)) continue
-      try {
-        const inv = await this.tenantRpc<{ status?: string }>('get_invoice', [
-          { payment_hash: hash },
-        ])
-        if (inv?.status === 'Received' || inv?.status === 'Paid') {
-          readyInboundToFulfill.push([hash, preimage])
-        }
-      } catch {
-        // ignore unknown/expired invoice
+    // Run outbound payment checks and inbound invoice checks IN PARALLEL (never sequentially!)
+    const outboundPromise = (async (): Promise<PaymentRow[]> => {
+      const tracked = Array.from(this.outboundPaymentHashes)
+      if (tracked.length > 0) {
+        const rows = await Promise.all(
+          tracked.map((hash) =>
+            this.tenantRpc<PaymentRow>('get_payment', [{ payment_hash: hash }]).catch(() => null),
+          ),
+        )
+        const resolved = rows.filter(
+          (p): p is PaymentRow => Boolean(p && (p.payment_preimage || p.status === 'Failed')),
+        )
+        if (resolved.length > 0) return resolved
       }
-    }
+      // Fallback for payments created before page reload
+      try {
+        const listRes = await this.tenantRpc<{ payments?: PaymentRow[] }>('list_payments', [
+          { limit: '0xa' },
+        ])
+        return Array.isArray(listRes?.payments) ? listRes.payments : []
+      } catch {
+        return []
+      }
+    })()
+
+    const inboundPromise = (async (): Promise<{
+      ready: Array<[string, string]>
+      prune: string[]
+    }> => {
+      const candidates = Array.from(this.inboundPreimages.entries()).filter(
+        ([hash]) => !activeHashesInNewCommitment.has(hash),
+      )
+      if (candidates.length === 0) return { ready: [], prune: [] }
+      const results = await Promise.all(
+        candidates.map(async ([hash, preimage]) => {
+          try {
+            const inv = await this.tenantRpc<{ status?: string }>('get_invoice', [
+              { payment_hash: hash },
+            ])
+            return { hash, preimage, status: inv?.status }
+          } catch {
+            return { hash, preimage, status: 'Unknown' }
+          }
+        }),
+      )
+      const ready: Array<[string, string]> = []
+      const prune: string[] = []
+      for (const r of results) {
+        if (r.status === 'Received' || r.status === 'Paid') {
+          ready.push([r.hash, r.preimage])
+          if (r.status === 'Paid') prune.push(r.hash)
+        } else if (r.status === 'Cancelled' || r.status === 'Expired' || r.status === 'Unknown') {
+          prune.push(r.hash)
+        }
+      }
+      return { ready, prune }
+    })()
+
+    const [payments, { ready: readyInboundToFulfill, prune: inboundToPrune }] = await Promise.all([
+      outboundPromise,
+      inboundPromise,
+    ])
 
     await this.withWasmLock(async () => {
       if (!this.wasm) await this.ensureInitialized()
@@ -315,16 +342,21 @@ export class LspSignerManager {
           await this.wasm!
             .authorize_fulfillment(channelId, p.payment_hash, p.payment_preimage)
             .catch(() => {})
+          this.outboundPaymentHashes.delete(p.payment_hash.toLowerCase())
         } else if (p.status === 'Failed') {
           await this.wasm!
             .authorize_cancellation(channelId, p.payment_hash)
             .catch(() => {})
+          this.outboundPaymentHashes.delete(p.payment_hash.toLowerCase())
         }
       }
       for (const [hash, preimage] of readyInboundToFulfill) {
         await this.wasm!
           .authorize_fulfillment(channelId, hash, preimage)
           .catch(() => {})
+      }
+      for (const hash of inboundToPrune) {
+        this.inboundPreimages.delete(hash)
       }
       await this.persist()
     })
@@ -401,24 +433,27 @@ export class LspSignerManager {
     return false
   }
 
+  private async getActiveChannelIds(): Promise<string[]> {
+    if (this.cachedChannelIds.length > 0) return this.cachedChannelIds
+    const res = await this.tenantRpc<{
+      channels: Array<{ channel_id: string }>
+    }>('list_channels', [{ include_closed: false }])
+    this.cachedChannelIds = (res.channels || [])
+      .map((c) => c.channel_id)
+      .filter(Boolean)
+    return this.cachedChannelIds
+  }
+
   /** Authorize an outbound payment across all ready channels in the local WASM signer. */
   async authorizeOutboundPayment(paymentHash: string, amountShannons: bigint): Promise<void> {
     this.outboundPaymentHashes.add(paymentHash.toLowerCase())
     await this.ensureInitialized()
-    const res = await this.tenantRpc<{
-      channels: Array<{ channel_id: string }>
-    }>('list_channels', [{ include_closed: false }])
+    const channelIds = await this.getActiveChannelIds()
     const now = Date.now()
     await this.withWasmLock(async () => {
-      for (const ch of res.channels || []) {
-        if (!ch.channel_id) continue
+      for (const cid of channelIds) {
         await this.wasm!
-          .authorize_outbound(
-            ch.channel_id,
-            paymentHash,
-            amountShannons.toString(),
-            now,
-          )
+          .authorize_outbound(cid, paymentHash, amountShannons.toString(), now)
           .catch(() => {})
       }
       await this.persist()
@@ -433,21 +468,12 @@ export class LspSignerManager {
   ): Promise<void> {
     this.inboundPreimages.set(paymentHash.toLowerCase(), preimage)
     await this.ensureInitialized()
-    const res = await this.tenantRpc<{
-      channels: Array<{ channel_id: string }>
-    }>('list_channels', [{ include_closed: false }])
+    const channelIds = await this.getActiveChannelIds()
     const now = Date.now()
     await this.withWasmLock(async () => {
-      for (const ch of res.channels || []) {
-        if (!ch.channel_id) continue
+      for (const cid of channelIds) {
         await this.wasm!
-          .authorize_inbound(
-            ch.channel_id,
-            paymentHash,
-            preimage,
-            amountShannons.toString(),
-            now,
-          )
+          .authorize_inbound(cid, paymentHash, preimage, amountShannons.toString(), now)
           .catch(() => {})
       }
       await this.persist()
@@ -509,6 +535,7 @@ export class LspSignerManager {
       await new Promise((r) => setTimeout(r, 800))
     }
 
+    this.cachedChannelIds = []
     return { closedCount }
   }
 
@@ -839,6 +866,7 @@ export class LspSignerManager {
     ])
 
     const txHash = submitRes?.funding_tx_hash || signedTx.hash()
+    this.cachedChannelIds = []
     this.startSigningSubscription()
     opts.onProgress({
       step: 'done',
