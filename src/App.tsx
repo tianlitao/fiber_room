@@ -11,6 +11,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Menu,
   Plus,
   Radio,
   RotateCcw,
@@ -232,6 +233,7 @@ export default function App() {
 
   // Chat composer, emoji picker, @transfer & red packet popovers
   const [draft, setDraft] = useState('')
+  const [showMobileRooms, setShowMobileRooms] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showTransferPopover, setShowTransferPopover] = useState(false)
   const [transferTargetPeerId, setTransferTargetPeerId] = useState('')
@@ -525,6 +527,7 @@ export default function App() {
 
   const selectRoom = (roomId: string | null) => {
     setSelectedRoomId(roomId)
+    setShowMobileRooms(false)
     setShowEmojiPicker(false)
     setShowTransferPopover(false)
     setShowRedPacketPopover(false)
@@ -964,54 +967,70 @@ export default function App() {
     .map(([roomId, info]) => ({ roomId, ...info }))
     .sort((a, b) => b.updatedAt - a.updatedAt)
   const offlineJoinedRooms = savedJoinedRooms.filter((r) => !roomStates[r.roomId])
+  const totalUnread = connectedRooms.reduce((acc, r) => acc + r.unreadCount, 0)
 
   return (
-    <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+    <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100">
       {/* Top Navbar */}
-      <header className="h-14 border-b border-zinc-800/80 px-4 md:px-6 flex items-center justify-between bg-zinc-950/80 backdrop-blur sticky top-0 z-20">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+      <header className="h-14 border-b border-zinc-800/80 px-3 sm:px-4 md:px-6 flex items-center justify-between gap-2 bg-zinc-950/90 backdrop-blur sticky top-0 z-30">
+        <div className="flex items-center gap-2 min-w-0">
+          {connectedRooms.length > 0 && (
+            <button
+              onClick={() => setShowMobileRooms((v) => !v)}
+              className="md:hidden relative p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white cursor-pointer shrink-0"
+              title="Rooms"
+            >
+              <Menu className="w-4 h-4" />
+              {totalUnread > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-zinc-950 font-bold text-[9px] flex items-center justify-center">
+                  {totalUnread > 9 ? '9+' : totalUnread}
+                </span>
+              )}
+            </button>
+          )}
+          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
             <Zap className="w-4 h-4" />
           </div>
-          <div>
-            <div className="font-semibold tracking-tight leading-none flex items-center gap-2">
-              fiberRoom
-              <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+          <div className="min-w-0">
+            <div className="font-semibold tracking-tight leading-none flex items-center gap-2 text-sm sm:text-base">
+              <span className="truncate">fiberRoom</span>
+              <span className="hidden sm:inline-flex text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shrink-0">
                 P2P + Fiber LSP
               </span>
             </div>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
+            <p className="hidden sm:block text-[11px] text-zinc-500 mt-0.5 truncate">
               Pay-to-Enter Ephemeral Chat · Zero Server Storage
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             onClick={() => setShowSettings(true)}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer"
+            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <span
-              className={`w-2 h-2 rounded-full ${
+              className={`w-2 h-2 rounded-full shrink-0 ${
                 nodeStatus.online ? 'bg-emerald-400' : 'bg-amber-400'
               }`}
             />
-            <Wallet className="w-3.5 h-3.5 text-zinc-400" />
+            <Wallet className="w-3.5 h-3.5 text-zinc-400 hidden sm:block shrink-0" />
             <span className="font-mono">
               {nodeStatus.online
                 ? `${formatCkb(nodeStatus.localBalanceShannons)} (${nodeStatus.channelCount} ch)`
-                : 'Connect Fiber LSP'}
+                : 'Connect LSP'}
             </span>
-            <Settings className="w-3.5 h-3.5 text-zinc-500" />
+            <Settings className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
           </button>
 
           {activeRoomId && (
             <button
               onClick={handleLeave}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/60 hover:text-red-300 transition cursor-pointer"
+              title="Leave current room"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/60 hover:text-red-300 transition cursor-pointer whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Leave
+              <span className="hidden sm:inline">Leave</span>
             </button>
           )}
         </div>
@@ -1029,10 +1048,22 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content with WeChat-style Multi-Room Sidebar */}
-      <div className="flex-1 flex min-h-0">
+      {/* Main Content with WeChat-style Multi-Room Sidebar (Drawer on mobile) */}
+      <div className="flex-1 flex min-h-0 relative">
+        {connectedRooms.length > 0 && showMobileRooms && (
+          <div
+            onClick={() => setShowMobileRooms(false)}
+            className="md:hidden fixed inset-0 top-14 bg-black/65 backdrop-blur-xs z-30"
+          />
+        )}
         {connectedRooms.length > 0 && (
-          <aside className="w-60 md:w-64 shrink-0 border-r border-zinc-800/80 bg-zinc-950 flex flex-col max-h-[calc(100vh-3.5rem)]">
+          <aside
+            className={`${
+              showMobileRooms
+                ? 'fixed inset-y-0 left-0 top-14 z-40 flex w-72 shadow-2xl'
+                : 'hidden'
+            } md:static md:z-auto md:flex md:w-64 shrink-0 border-r border-zinc-800/80 bg-zinc-950 flex-col h-[calc(100dvh-3.5rem)]`}
+          >
             <div className="px-3 py-3 border-b border-zinc-800/80 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-zinc-300">
                 Rooms ({connectedRooms.length})
@@ -1476,7 +1507,7 @@ export default function App() {
         /* Active Room Layout */
         <main className="flex-1 flex min-w-0 min-h-0">
           {/* Chat Column */}
-          <section className="flex-1 flex flex-col min-w-0 border-r border-zinc-800/80 h-[calc(100vh-3.5rem)]">
+          <section className="flex-1 flex flex-col min-w-0 border-r border-zinc-800/80 h-[calc(100dvh-3.5rem)]">
             {/* Room Header */}
             <div className="px-5 py-3.5 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 bg-zinc-900/30">
               <div>
@@ -1783,7 +1814,7 @@ export default function App() {
                 {/* Composer with Emoji Picker */}
                 <div className="relative border-t border-zinc-800/80 bg-zinc-950">
                   {showEmojiPicker && (
-                    <div className="absolute bottom-full left-4 mb-2 w-72 rounded-2xl border border-zinc-800 bg-zinc-900/95 backdrop-blur shadow-2xl p-3 space-y-2.5 z-30">
+                    <div className="absolute bottom-full left-2 right-2 sm:left-4 sm:right-auto sm:w-72 mb-2 rounded-2xl border border-zinc-800 bg-zinc-900/95 backdrop-blur shadow-2xl p-3 space-y-2.5 z-30">
                       <div className="flex items-center justify-between text-[11px] text-zinc-400">
                         <span className="font-medium">Quick Emojis</span>
                         <button
@@ -1818,7 +1849,7 @@ export default function App() {
                   {showTransferPopover && (
                     <form
                       onSubmit={handleDirectTransfer}
-                      className="absolute bottom-full left-4 mb-2 w-72 rounded-2xl border border-emerald-500/35 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
+                      className="absolute bottom-full left-2 right-2 sm:left-4 sm:right-auto sm:w-72 mb-2 rounded-2xl border border-emerald-500/35 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
                     >
                       <div className="flex items-center justify-between text-xs font-semibold text-emerald-300">
                         <span className="flex items-center gap-1.5">
@@ -1906,7 +1937,7 @@ export default function App() {
                   {showRedPacketPopover && (
                     <form
                       onSubmit={handleSendRedPacket}
-                      className="absolute bottom-full left-4 mb-2 w-76 rounded-2xl border border-amber-500/40 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
+                      className="absolute bottom-full left-2 right-2 sm:left-4 sm:right-auto sm:w-76 mb-2 rounded-2xl border border-amber-500/40 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
                     >
                       <div className="flex items-center justify-between text-xs font-semibold text-amber-300">
                         <span className="flex items-center gap-1.5">
@@ -2113,8 +2144,8 @@ export default function App() {
 
       {/* Fiber LSP Settings Modal */}
       {showSettings && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-sm flex items-center gap-2">
                 <Wallet className="w-4 h-4 text-emerald-400" />
