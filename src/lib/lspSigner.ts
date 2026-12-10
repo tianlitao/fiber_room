@@ -100,6 +100,7 @@ export class LspSignerManager {
   private token = ''
   private onSigningLog?: (msg: string) => void
   private onSigningError?: (err: string | null) => void
+  private onChannelSigned?: () => void
   private inboundPreimages = new Map<string, string>()
   private outboundPaymentHashes = new Set<string>()
   private closingChannelFeeRates = new Map<string, number>()
@@ -118,6 +119,10 @@ export class LspSignerManager {
 
   setSigningErrorHandler(fn: (err: string | null) => void) {
     this.onSigningError = fn
+  }
+
+  setChannelSignedHandler(fn: () => void) {
+    this.onChannelSigned = fn
   }
 
   updateEndpoints(rpcUrl: string, wsUrl: string, token?: string) {
@@ -390,6 +395,7 @@ export class LspSignerManager {
     if (outcome.action === 'submit' && outcome.params) {
       await this.tenantRpc('submit_channel_signature', [outcome.params])
       this.onSigningLog?.(`Auto-signed channel transition (${channelId.slice(0, 12)}…)`)
+      this.onChannelSigned?.()
       return true
     }
     return false

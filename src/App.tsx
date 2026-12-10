@@ -198,6 +198,11 @@ export default function App() {
     })
   }
   lspSignerRef.current.setSigningErrorHandler(setSignerError)
+  lspSignerRef.current.setChannelSignedHandler(() => {
+    setTimeout(() => {
+      fiberClient.getStatus().then(setNodeStatus).catch(() => {})
+    }, 250)
+  })
   fiberClient.setAuthorizer(lspSignerRef.current)
 
   // Lobby form state
