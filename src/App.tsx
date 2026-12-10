@@ -975,7 +975,7 @@ export default function App() {
   const totalUnread = connectedRooms.reduce((acc, r) => acc + r.unreadCount, 0)
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100">
+    <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100 overflow-x-hidden">
       {/* Top Navbar */}
       <header className="h-14 border-b border-zinc-800/80 px-3 sm:px-4 md:px-6 flex items-center justify-between gap-2 bg-zinc-950/90 backdrop-blur sticky top-0 z-30">
         <div className="flex items-center gap-2 min-w-0">
@@ -2028,7 +2028,7 @@ export default function App() {
 
                   <form
                     onSubmit={handleSend}
-                    className="p-4 flex items-center gap-2"
+                    className="p-2.5 sm:p-4 flex items-center gap-1.5 sm:gap-2"
                   >
                     <button
                       type="button"
@@ -2038,7 +2038,7 @@ export default function App() {
                         setShowRedPacketPopover(false)
                       }}
                       title="Insert emoji"
-                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                      className={`p-2 sm:p-2.5 shrink-0 rounded-xl border transition cursor-pointer ${
                         showEmojiPicker
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                           : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-zinc-200'
@@ -2054,7 +2054,7 @@ export default function App() {
                         setShowRedPacketPopover(false)
                       }}
                       title="Send CKB directly to a member (@mention)"
-                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                      className={`p-2 sm:p-2.5 shrink-0 rounded-xl border transition cursor-pointer ${
                         showTransferPopover
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                           : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-emerald-300'
@@ -2070,7 +2070,7 @@ export default function App() {
                         setShowTransferPopover(false)
                       }}
                       title="Drop a Fiber Red Packet in this room"
-                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                      className={`p-2 sm:p-2.5 shrink-0 rounded-xl border transition cursor-pointer ${
                         showRedPacketPopover
                           ? 'bg-red-500/20 border-amber-400/50 text-amber-300'
                           : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-amber-300'
@@ -2082,16 +2082,16 @@ export default function App() {
                       ref={composerInputRef}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
-                      placeholder="Write an end-to-end encrypted message…"
-                      className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                      placeholder="Encrypted message…"
+                      className="flex-1 min-w-0 px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
                     />
                     <button
                       type="submit"
                       disabled={!draft.trim()}
-                      className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold text-sm flex items-center gap-1.5 transition cursor-pointer"
+                      className="px-3 sm:px-4 py-2 sm:py-2.5 shrink-0 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold text-sm flex items-center gap-1.5 transition cursor-pointer"
                     >
                       <Send className="w-4 h-4" />
-                      Send
+                      <span className="hidden sm:inline">Send</span>
                     </button>
                   </form>
                 </div>
