@@ -1,0 +1,8 @@
+node_modules
+dist
+crates/*/target
+.env
+.env.local
+*.log
+*.tsbuildinfo
+.DS_Store

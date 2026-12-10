@@ -1,0 +1,21 @@
+[package]
+name = "fiber-lsp-wasm"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+async-trait = "0.1"
+ckb-types = "1"
+fiber-json-types = { git = "https://github.com/nervosnetwork/fiber.git", tag = "v0.11.0-rc2" }
+fiber-lsp-sdk = { git = "https://github.com/nervosnetwork/fiber.git", tag = "v0.11.0-rc2", features = ["json"] }
+fiber-types = { git = "https://github.com/nervosnetwork/fiber.git", tag = "v0.11.0-rc2" }
+getrandom = { version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "0.4"

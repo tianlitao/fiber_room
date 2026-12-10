@@ -1,0 +1,34 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const __wbg_wasmlspsigner_free: (a: number, b: number) => void;
+export const wasmlspsigner_abandon_pending_channel: (a: number) => any;
+export const wasmlspsigner_allocate_pending_channel: (a: number) => any;
+export const wasmlspsigner_authorize_cancellation: (a: number, b: number, c: number, d: number, e: number) => any;
+export const wasmlspsigner_authorize_fulfillment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+export const wasmlspsigner_authorize_inbound: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
+export const wasmlspsigner_authorize_outbound: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
+export const wasmlspsigner_bind_opened_channel: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => any;
+export const wasmlspsigner_create_or_open: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
+export const wasmlspsigner_export_session_json: (a: number) => [number, number, number, number];
+export const wasmlspsigner_export_store_json: (a: number) => [number, number, number, number];
+export const wasmlspsigner_handle_channel_status: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
+export const wasmlspsigner_identity_pubkey_hex: (a: number) => [number, number];
+export const wasmlspsigner_root_key_hex: (a: number) => [number, number];
+export const wasmlspsigner_set_token: (a: number, b: number, c: number, d: number) => [number, number];
+export const wasmlspsigner_tenant_id: (a: number) => [number, number];
+export const rustsecp256k1_v0_10_0_default_error_callback_fn: (a: number, b: number) => void;
+export const rustsecp256k1_v0_10_0_default_illegal_callback_fn: (a: number, b: number) => void;
+export const rustsecp256k1_v0_10_0_context_destroy: (a: number) => void;
+export const rustsecp256k1_v0_10_0_context_create: (a: number) => number;
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
+export const __wbindgen_export_2: WebAssembly.Table;
+export const __wbindgen_export_3: WebAssembly.Table;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __externref_table_dealloc: (a: number) => void;
+export const closure183_externref_shim: (a: number, b: number, c: any) => void;
+export const closure319_externref_shim: (a: number, b: number, c: any, d: any) => void;
+export const __wbindgen_start: () => void;

@@ -1,0 +1,1387 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ccc } from '@ckb-ccc/connector-react'
+import { QRCodeSVG } from 'qrcode.react'
+import {
+  ArrowDownToLine,
+  Check,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Lock,
+  LogOut,
+  Plus,
+  Radio,
+  RotateCcw,
+  Send,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Unlock,
+  Users,
+  Wallet,
+  Zap,
+} from 'lucide-react'
+import {
+  FiberClient,
+  formatCkb,
+  type FiberConnectionConfig,
+  type FiberNodeStatus,
+} from './lib/fiber'
+import {
+  fetchLspPublicStatus,
+  type LspPublicStatus,
+} from './lib/lspAuth'
+import {
+  LspSignerManager,
+  type DepositProgress,
+} from './lib/lspSigner'
+import {
+  FiberP2PRoom,
+  type AuditLogEntry,
+  type DecryptedChatMessage,
+  type RoomMeta,
+} from './lib/p2pRoom'
+
+const DEFAULT_CONFIG: FiberConnectionConfig = {
+  rpcUrl: 'https://fiber-lsp.nervos.eu.cc',
+  wsUrl: 'wss://fiber-lsp.nervos.eu.cc/ws',
+  biscuitToken: '',
+  currency: 'Fibt',
+  nodeLabel: '',
+}
+
+interface SavedHostedRoom {
+  roomId: string
+  title: string
+  description: string
+  ticketPriceCkb: number
+  hostName: string
+  roomKeyBase64: string
+  updatedAt: number
+}
+
+interface SavedGuestKey {
+  roomKeyBase64: string
+  title?: string
+  updatedAt: number
+}
+
+const HOSTED_ROOMS_KEY = 'fiberroom_hosted_rooms'
+const GUEST_KEYS_KEY = 'fiberroom_guest_keys'
+
+function loadHostedRooms(): SavedHostedRoom[] {
+  try {
+    const raw = localStorage.getItem(HOSTED_ROOMS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function loadGuestKeys(): Record<string, SavedGuestKey> {
+  try {
+    const raw = localStorage.getItem(GUEST_KEYS_KEY)
+    if (!raw) return {}
+    return JSON.parse(raw) || {}
+  } catch {
+    return {}
+  }
+}
+
+function generateRoomSlug(): string {
+  const words = ['alpha', 'fiber', 'silk', 'ckb', 'orbit', 'nova', 'pulse', 'zen']
+  const w1 = words[Math.floor(Math.random() * words.length)]
+  const w2 = words[Math.floor(Math.random() * words.length)]
+  const suffix = Math.random().toString(36).slice(2, 6)
+  return `${w1}-${w2}-${suffix}`
+}
+
+export default function App() {
+  // Parse room ID from URL hash (?room=xxx)
+  const initialRoomFromUrl = useMemo(() => {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('room') || ''
+  }, [])
+
+  // Fiber connection config (persisted in localStorage)
+  const [fiberConfig, setFiberConfig] = useState<FiberConnectionConfig>(() => {
+    try {
+      const saved = localStorage.getItem('fiberroom_config')
+      if (saved) return { ...DEFAULT_CONFIG, ...JSON.parse(saved) }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_CONFIG
+  })
+  const fiberClient = useMemo(() => new FiberClient(fiberConfig), [])
+  const [nodeStatus, setNodeStatus] = useState<FiberNodeStatus>({
+    online: false,
+    channelCount: 0,
+    localBalanceShannons: 0n,
+    remoteBalanceShannons: 0n,
+  })
+  const [showSettings, setShowSettings] = useState(false)
+  const [lspPublicStatus, setLspPublicStatus] = useState<LspPublicStatus | null>(null)
+  const [registeringTenant, setRegisteringTenant] = useState(false)
+  const [tenantId, setTenantId] = useState<string>(() => localStorage.getItem('fiberroom_tenant_id') || '')
+
+  // CKB CCC Wallet (JoyID / MetaMask / OKX) & Deposit to Fiber Channel
+  const { open: openWalletModal, disconnect: disconnectWallet } = ccc.useCcc()
+  const cccSigner = ccc.useSigner()
+  const [ckbAddress, setCkbAddress] = useState<string>('')
+  const [ckbBalance, setCkbBalance] = useState<string>('')
+  const [depositAmountCkb, setDepositAmountCkb] = useState('200')
+  const [depositing, setDepositing] = useState(false)
+  const [activatingInbound, setActivatingInbound] = useState(false)
+  const [confirmingChannel, setConfirmingChannel] = useState(false)
+  const [depositProgress, setDepositProgress] = useState<DepositProgress | null>(null)
+  const [signerError, setSignerError] = useState<string | null>(null)
+
+  const lspSignerRef = useRef<LspSignerManager | null>(null)
+  if (!lspSignerRef.current) {
+    lspSignerRef.current = new LspSignerManager({
+      rpcUrl: DEFAULT_CONFIG.rpcUrl,
+      wsUrl: DEFAULT_CONFIG.wsUrl,
+    })
+  }
+  lspSignerRef.current.setSigningErrorHandler(setSignerError)
+  fiberClient.setAuthorizer(lspSignerRef.current)
+
+  // Lobby form state
+  const [modeTab, setModeTab] = useState<'create' | 'join'>(
+    initialRoomFromUrl ? 'join' : 'create',
+  )
+  const [displayName, setDisplayName] = useState(() =>
+    initialRoomFromUrl ? 'Alice' : 'Host',
+  )
+  const [roomTitle, setRoomTitle] = useState('CKB Alpha Signals #1')
+  const [roomDesc, setRoomDesc] = useState(
+    'Zero-server encrypted alpha group. Pay once via Fiber Network, zero platform fee.',
+  )
+  const [ticketPriceCkb, setTicketPriceCkb] = useState('1')
+  const [joinRoomId, setJoinRoomId] = useState(initialRoomFromUrl)
+  const [hostedRooms, setHostedRooms] = useState<SavedHostedRoom[]>(loadHostedRooms)
+  const [guestKeys, setGuestKeys] = useState<Record<string, SavedGuestKey>>(loadGuestKeys)
+
+  // Active room state
+  const roomRef = useRef<FiberP2PRoom | null>(null)
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null)
+  const [isHost, setIsHost] = useState(false)
+  const [roomMeta, setRoomMeta] = useState<RoomMeta | null>(null)
+  const [unlocked, setUnlocked] = useState(false)
+  const [peers, setPeers] = useState<string[]>([])
+  const [messages, setMessages] = useState<DecryptedChatMessage[]>([])
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([])
+  const [errorBanner, setErrorBanner] = useState<string | null>(null)
+
+  // Ticket payment state (for Guest)
+  const [ticketInvoice, setTicketInvoice] = useState<{
+    invoiceAddress: string
+    paymentHash: string
+    ticketPriceCkb: number
+  } | null>(null)
+  const [payingTicket, setPayingTicket] = useState(false)
+  const [requestingTicket, setRequestingTicket] = useState(false)
+
+  // Chat composer
+  const [draft, setDraft] = useState('')
+  const [tippingMsgId, setTippingMsgId] = useState<string | null>(null)
+  const [copiedLink, setCopiedLink] = useState(false)
+  const messagesEndRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    fiberClient.updateConfig(fiberConfig)
+    lspSignerRef.current?.updateEndpoints(
+      fiberConfig.rpcUrl,
+      fiberConfig.wsUrl,
+      fiberConfig.biscuitToken,
+    )
+    localStorage.setItem('fiberroom_config', JSON.stringify(fiberConfig))
+    fiberClient.getStatus().then(setNodeStatus)
+  }, [fiberConfig, fiberClient])
+
+  // Start background WebSocket signing daemon if tenant is already registered
+  useEffect(() => {
+    if (!fiberConfig.biscuitToken) return
+    lspSignerRef.current
+      ?.ensureInitialized()
+      .then(() => lspSignerRef.current?.startSigningSubscription())
+      .catch(() => {})
+    return () => {
+      lspSignerRef.current?.stop()
+    }
+  }, [fiberConfig.biscuitToken])
+
+  // Load connected CKB CCC wallet address & Testnet balance
+  useEffect(() => {
+    if (!cccSigner) {
+      setCkbAddress('')
+      setCkbBalance('')
+      return
+    }
+    let cancelled = false
+    Promise.all([cccSigner.getRecommendedAddress(), cccSigner.getBalance()])
+      .then(([addr, bal]) => {
+        if (cancelled) return
+        setCkbAddress(addr)
+        setCkbBalance(ccc.fixedPointToString(bal))
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [cccSigner])
+
+  useEffect(() => {
+    if (!showSettings) return
+    fetchLspPublicStatus(fiberConfig.rpcUrl)
+      .then(setLspPublicStatus)
+      .catch(() => setLspPublicStatus(null))
+  }, [showSettings, fiberConfig.rpcUrl])
+
+  const handleRegisterTenant = async () => {
+    setRegisteringTenant(true)
+    setErrorBanner(null)
+    try {
+      const reg = await lspSignerRef.current!.registerTenant()
+      setTenantId(reg.tenantId)
+      localStorage.setItem('fiberroom_tenant_id', reg.tenantId)
+      setFiberConfig((c) => ({
+        ...c,
+        biscuitToken: reg.token,
+        nodeLabel: reg.tenantId.slice(0, 8),
+      }))
+      const updated = await fetchLspPublicStatus(fiberConfig.rpcUrl).catch(() => null)
+      if (updated) setLspPublicStatus(updated)
+    } catch (err) {
+      setErrorBanner(
+        `Tenant registration failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      setRegisteringTenant(false)
+    }
+  }
+
+  const handleDepositAndOpenChannel = async () => {
+    if (!cccSigner) {
+      openWalletModal()
+      return
+    }
+    const amt = Math.max(100, parseFloat(depositAmountCkb) || 200)
+    const prevChannelCount = nodeStatus.channelCount
+    const prevBalance = nodeStatus.localBalanceShannons
+    setDepositing(true)
+    setConfirmingChannel(false)
+    setDepositProgress(null)
+    setErrorBanner(null)
+    try {
+      const res = await lspSignerRef.current!.depositAndOpenChannel({
+        cccSigner,
+        amountCkb: amt,
+        onProgress: (p) => setDepositProgress(p),
+      })
+      // Refresh tenant token if auto-registered during deposit
+      const { tenantId: tid, token } = await lspSignerRef.current!.ensureInitialized()
+      if (token && token !== fiberConfig.biscuitToken) {
+        setTenantId(tid)
+        localStorage.setItem('fiberroom_tenant_id', tid)
+        setFiberConfig((c) => ({ ...c, biscuitToken: token, nodeLabel: tid.slice(0, 8) }))
+      }
+
+      // Poll Fiber LSP until the new channel reaches ChannelReady on-chain
+      setDepositing(false)
+      setConfirmingChannel(true)
+      const pollStart = Date.now()
+      const pollDeadline = pollStart + 120_000
+      let confirmed = false
+      while (Date.now() < pollDeadline) {
+        await new Promise((r) => setTimeout(r, 3000))
+        const st = await fiberClient.getStatus()
+        setNodeStatus(st)
+        const elapsedSec = Math.round((Date.now() - pollStart) / 1000)
+        if (st.channelCount > prevChannelCount || st.localBalanceShannons > prevBalance) {
+          confirmed = true
+          setDepositProgress({
+            step: 'done',
+            message: `Channel Ready! Available Fiber balance: ${formatCkb(st.localBalanceShannons)} (${st.channelCount} ch)`,
+            channelId: res.channelId,
+            txHash: res.txHash,
+          })
+          // Also refresh L1 CKB balance
+          cccSigner.getBalance().then((bal) => setCkbBalance(ccc.fixedPointToString(bal))).catch(() => {})
+          break
+        }
+        setDepositProgress({
+          step: 'done',
+          message: `Waiting for CKB Testnet confirmation… (${elapsedSec}s)`,
+          channelId: res.channelId,
+          txHash: res.txHash,
+        })
+      }
+      if (!confirmed) {
+        setDepositProgress({
+          step: 'done',
+          message: 'Funding tx broadcasted. Click "Save & Test Connection" in a moment to refresh balance.',
+          channelId: res.channelId,
+          txHash: res.txHash,
+        })
+      }
+    } catch (err) {
+      setErrorBanner(
+        `Deposit / Open Channel failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      setDepositing(false)
+      setConfirmingChannel(false)
+    }
+  }
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  useEffect(() => {
+    return () => {
+      roomRef.current?.leave()
+    }
+  }, [])
+
+  const isFiberReady = nodeStatus.online && nodeStatus.channelCount > 0
+  const hasRecvCapacity = nodeStatus.remoteBalanceShannons > 0n
+
+  const saveHostedRoomLocal = (entry: SavedHostedRoom) => {
+    setHostedRooms((prev) => {
+      const next = [entry, ...prev.filter((r) => r.roomId !== entry.roomId)].slice(0, 8)
+      localStorage.setItem(HOSTED_ROOMS_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  const destroyHostedRoomLocal = (roomIdToRemove: string) => {
+    setHostedRooms((prev) => {
+      const next = prev.filter((r) => r.roomId !== roomIdToRemove)
+      localStorage.setItem(HOSTED_ROOMS_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  const saveGuestKeyLocal = (roomIdToSave: string, keyB64: string, title?: string) => {
+    setGuestKeys((prev) => {
+      const next = {
+        ...prev,
+        [roomIdToSave]: {
+          roomKeyBase64: keyB64,
+          title: title || prev[roomIdToSave]?.title,
+          updatedAt: Date.now(),
+        },
+      }
+      localStorage.setItem(GUEST_KEYS_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  const startRoom = async (asHost: boolean, resumeHosted?: SavedHostedRoom) => {
+    setErrorBanner(null)
+    if (asHost && !isFiberReady) {
+      setShowSettings(true)
+      setErrorBanner('Please connect to Fiber LSP and deposit CKB to open a channel before creating a paid room.')
+      return
+    }
+    if (asHost && !hasRecvCapacity) {
+      setErrorBanner('Please activate 20 CKB Receive Capacity first so your channel can receive guest ticket payments.')
+      return
+    }
+    const targetRoomId = asHost
+      ? resumeHosted?.roomId || generateRoomSlug()
+      : joinRoomId.trim()
+    if (!targetRoomId) {
+      setErrorBanner('Please enter a Room ID or paste an invite link.')
+      return
+    }
+    const cleanId = targetRoomId.includes('room=')
+      ? new URL(targetRoomId).searchParams.get('room') || targetRoomId
+      : targetRoomId
+
+    const effectiveTitle = resumeHosted?.title || roomTitle.trim() || 'Private Fiber Room'
+    const effectiveDesc = resumeHosted?.description ?? roomDesc.trim()
+    const effectivePrice =
+      resumeHosted?.ticketPriceCkb ?? Math.max(0.01, parseFloat(ticketPriceCkb) || 1)
+    const effectiveName = resumeHosted?.hostName || displayName.trim() || (asHost ? 'Host' : 'Guest')
+
+    roomRef.current?.leave()
+    setMessages([])
+    setAuditLogs([])
+    setPeers([])
+    setRoomMeta(null)
+    setTicketInvoice(null)
+    setUnlocked(false)
+    setIsHost(asHost)
+    setActiveRoomId(cleanId)
+
+    const url = new URL(window.location.href)
+    url.searchParams.set('room', cleanId)
+    window.history.replaceState({}, '', url.toString())
+
+    const p2p = new FiberP2PRoom({
+      roomId: cleanId,
+      isHost: asHost,
+      displayName: effectiveName,
+      fiber: fiberClient,
+      callbacks: {
+        onPeersChange: (p) => setPeers(p),
+        onRoomMeta: (meta) => setRoomMeta(meta),
+        onTicketInvoice: (inv) => {
+          setRequestingTicket(false)
+          setTicketInvoice({
+            invoiceAddress: inv.invoiceAddress,
+            paymentHash: inv.paymentHash,
+            ticketPriceCkb: inv.ticketPriceCkb,
+          })
+        },
+        onUnlocked: (roomKeyBase64) => {
+          setUnlocked(true)
+          setPayingTicket(false)
+          if (asHost) {
+            saveHostedRoomLocal({
+              roomId: cleanId,
+              title: effectiveTitle,
+              description: effectiveDesc,
+              ticketPriceCkb: effectivePrice,
+              hostName: effectiveName,
+              roomKeyBase64,
+              updatedAt: Date.now(),
+            })
+          } else {
+            saveGuestKeyLocal(cleanId, roomKeyBase64)
+          }
+        },
+        onMessage: (msg) =>
+          setMessages((prev) =>
+            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg],
+          ),
+        onTipReceived: (receipt) =>
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === receipt.msgId
+                ? {
+                    ...m,
+                    tipTotalCkb: Number((m.tipTotalCkb + receipt.amountCkb).toFixed(4)),
+                    tipCount: m.tipCount + 1,
+                  }
+                : m,
+            ),
+          ),
+        onAudit: (entry) =>
+          setAuditLogs((prev) => [entry, ...prev].slice(0, 60)),
+        onError: (err) => setErrorBanner(err),
+      },
+    })
+
+    roomRef.current = p2p
+    const cachedGuestKey = !asHost ? guestKeys[cleanId]?.roomKeyBase64 : undefined
+    await p2p.init(
+      asHost
+        ? {
+            title: effectiveTitle,
+            description: effectiveDesc,
+            ticketPriceCkb: effectivePrice,
+            existingRoomKeyBase64: resumeHosted?.roomKeyBase64,
+          }
+        : undefined,
+      cachedGuestKey,
+    )
+  }
+
+  const handleLeave = () => {
+    roomRef.current?.leave()
+    roomRef.current = null
+    setActiveRoomId(null)
+    setUnlocked(false)
+    setRoomMeta(null)
+    setTicketInvoice(null)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('room')
+    window.history.replaceState({}, '', url.toString())
+  }
+
+  const handleRequestTicket = () => {
+    setErrorBanner(null)
+    setRequestingTicket(true)
+    roomRef.current?.requestTicket()
+  }
+
+  const handleActivateInbound = async () => {
+    setActivatingInbound(true)
+    setErrorBanner(null)
+    try {
+      const base = fiberConfig.rpcUrl.replace(/\/+$/, '')
+      const invRes = await fetch(`${base}/lsp/inbound-invoice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount_ckb: 20 }),
+      })
+      const invData = await invRes.json()
+      if (!invRes.ok || !invData.invoice_address) {
+        throw new Error(invData.error?.message || invData.error || 'Failed to get inbound invoice')
+      }
+      const paid = await fiberClient.payInvoice(invData.invoice_address, 20)
+      if (paid.status !== 'Success') {
+        throw new Error(paid.failedError || `Payment ended with status: ${paid.status}`)
+      }
+      const st = await fiberClient.getStatus()
+      setNodeStatus(st)
+      setDepositProgress({
+        step: 'done',
+        message: `Receive capacity activated! Spendable: ${formatCkb(st.localBalanceShannons)} · Receivable: ${formatCkb(st.remoteBalanceShannons)}`,
+      })
+    } catch (err) {
+      setErrorBanner(
+        `Inbound activation failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      setActivatingInbound(false)
+    }
+  }
+
+  const handlePayTicket = async () => {
+    if (!ticketInvoice) return
+    if (!isFiberReady) {
+      setShowSettings(true)
+      setErrorBanner('Connect Fiber LSP and deposit CKB to pay via channel, or scan the QR code with an external Fiber wallet.')
+      return
+    }
+    setErrorBanner(null)
+    setPayingTicket(true)
+    try {
+      const res = await fiberClient.payInvoice(
+        ticketInvoice.invoiceAddress,
+        ticketInvoice.ticketPriceCkb,
+      )
+      if (res.status === 'Failed') {
+        setErrorBanner(res.failedError || 'Fiber payment failed (check if Host has inbound receive capacity)')
+        setPayingTicket(false)
+      } else if (res.status !== 'Success') {
+        setErrorBanner(`Payment still ${res.status}. Ensure both Host and Guest tabs are open for channel signing.`)
+        setPayingTicket(false)
+      } else {
+        fiberClient.getStatus().then(setNodeStatus)
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+      setPayingTicket(false)
+    }
+  }
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const text = draft.trim()
+    if (!text || !roomRef.current) return
+    try {
+      await roomRef.current.sendMessage(text)
+      setDraft('')
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleTip = async (msg: DecryptedChatMessage) => {
+    if (!roomRef.current || msg.senderPeerId === 'me' || msg.senderPeerId === 'peer') return
+    setTippingMsgId(msg.id)
+    setErrorBanner(null)
+    try {
+      await roomRef.current.tipMessage(msg.id, msg.senderPeerId, 0.1)
+      fiberClient.getStatus().then(setNodeStatus)
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setTippingMsgId(null)
+    }
+  }
+
+  const copyShareLink = () => {
+    if (!activeRoomId) return
+    const url = `${window.location.origin}${window.location.pathname}?room=${activeRoomId}`
+    navigator.clipboard.writeText(url)
+    setCopiedLink(true)
+    setTimeout(() => setCopiedLink(false), 2000)
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+      {/* Top Navbar */}
+      <header className="h-14 border-b border-zinc-800/80 px-4 md:px-6 flex items-center justify-between bg-zinc-950/80 backdrop-blur sticky top-0 z-20">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+            <Zap className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="font-semibold tracking-tight leading-none flex items-center gap-2">
+              fiberRoom
+              <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                P2P + Fiber LSP
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              Pay-to-Enter Ephemeral Chat · Zero Server Storage
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowSettings(true)}
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                nodeStatus.online ? 'bg-emerald-400' : 'bg-amber-400'
+              }`}
+            />
+            <Wallet className="w-3.5 h-3.5 text-zinc-400" />
+            <span className="font-mono">
+              {nodeStatus.online
+                ? `${formatCkb(nodeStatus.localBalanceShannons)} (${nodeStatus.channelCount} ch)`
+                : 'Connect Fiber LSP'}
+            </span>
+            <Settings className="w-3.5 h-3.5 text-zinc-500" />
+          </button>
+
+          {activeRoomId && (
+            <button
+              onClick={handleLeave}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/60 hover:text-red-300 transition cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Leave
+            </button>
+          )}
+        </div>
+      </header>
+
+      {errorBanner && (
+        <div className="bg-red-950/60 border-b border-red-800/60 px-6 py-2 text-xs text-red-200 flex items-center justify-between">
+          <span>{errorBanner}</span>
+          <button
+            onClick={() => setErrorBanner(null)}
+            className="text-red-400 hover:text-red-200 ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Main Content */}
+      {!activeRoomId ? (
+        <main className="flex-1 flex items-center justify-center p-4 md:p-8">
+          <div className="w-full max-w-4xl grid md:grid-cols-5 gap-6 items-start">
+            {/* Left Value Prop */}
+            <div className="md:col-span-2 space-y-5 pt-2">
+              <div className="inline-flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-full">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Cryptographically Enforced Paywall
+              </div>
+              <h1 className="text-3xl font-bold tracking-tight leading-tight">
+                Private rooms unlocked by{' '}
+                <span className="text-emerald-400">Fiber Network</span>.
+              </h1>
+              <p className="text-sm text-zinc-400 leading-relaxed">
+                Create an encrypted alpha group, paid Q&amp;A room, or private creator
+                chat in seconds. Guests pay directly to your Fiber LSP wallet to
+                receive the AES-256 room key.
+              </p>
+
+              <div className="space-y-3 pt-2 text-xs text-zinc-400">
+                <div className="flex items-start gap-2.5">
+                  <Lock className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-zinc-200">Zero server storage:</strong>{' '}
+                    Messages travel directly browser-to-browser via WebRTC (Trystero).
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <KeyRound className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-zinc-200">Unbypassable ticket:</strong>{' '}
+                    Room AES-256 key is ECDH-sealed only after Fiber invoice settlement.
+                  </span>
+                </div>
+                <div className="flex items-start gap-2.5">
+                  <Zap className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-zinc-200">0% platform fee:</strong> 100%
+                    of ticket revenue settles instantly over CKB Fiber channels.
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Card: Create or Join */}
+            <div className="md:col-span-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 shadow-2xl">
+              <div className="grid grid-cols-2 p-1 rounded-xl bg-zinc-950 border border-zinc-800 mb-5">
+                <button
+                  onClick={() => setModeTab('create')}
+                  className={`py-2 text-xs font-medium rounded-lg transition cursor-pointer ${
+                    modeTab === 'create'
+                      ? 'bg-zinc-800 text-white shadow'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Create Paid Room
+                </button>
+                <button
+                  onClick={() => setModeTab('join')}
+                  className={`py-2 text-xs font-medium rounded-lg transition cursor-pointer ${
+                    modeTab === 'join'
+                      ? 'bg-zinc-800 text-white shadow'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Join Existing Room
+                </button>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs text-zinc-400 mb-1.5">
+                    Your Display Name
+                  </label>
+                  <input
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="e.g. Satoshi"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+
+                {modeTab === 'create' ? (
+                  <>
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">
+                        Room Title
+                      </label>
+                      <input
+                        value={roomTitle}
+                        onChange={(e) => setRoomTitle(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">
+                        Public Pitch (visible before paying)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={roomDesc}
+                        onChange={(e) => setRoomDesc(e.target.value)}
+                        className="w-full px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60 resize-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">
+                        Entry Ticket Price (CKB over Fiber)
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.01"
+                          value={ticketPriceCkb}
+                          onChange={(e) => setTicketPriceCkb(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm font-mono focus:outline-none focus:border-emerald-500/60"
+                        />
+                        <span className="absolute right-3.5 top-2.5 text-xs font-mono text-emerald-400">
+                          CKB
+                        </span>
+                      </div>
+                    </div>
+                    {!isFiberReady && (
+                      <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 p-3 text-xs text-amber-200 flex items-center justify-between gap-2">
+                        <span>
+                          Connect Fiber LSP &amp; open a channel to receive ticket payments.
+                        </span>
+                        <button
+                          onClick={() => setShowSettings(true)}
+                          className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-medium cursor-pointer"
+                        >
+                          Setup
+                        </button>
+                      </div>
+                    )}
+                    {isFiberReady && !hasRecvCapacity && (
+                      <div className="rounded-xl bg-sky-500/10 border border-sky-500/30 p-3 text-xs text-sky-200 flex items-center justify-between gap-2">
+                        <span>
+                          Receive capacity is <strong>0 CKB</strong>. Activate 20 CKB inbound liquidity before hosting.
+                        </span>
+                        <button
+                          onClick={handleActivateInbound}
+                          disabled={activatingInbound}
+                          className="shrink-0 px-2.5 py-1.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/30 text-sky-100 font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {activatingInbound ? 'Activating…' : '⚡ Activate 20 CKB'}
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      onClick={() => startRoom(true)}
+                      disabled={isFiberReady && !hasRecvCapacity}
+                      className={`w-full py-3 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                        isFiberReady && hasRecvCapacity
+                          ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950'
+                          : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700'
+                      }`}
+                    >
+                      {isFiberReady ? (
+                        <>
+                          <Plus className="w-4 h-4" />
+                          Launch Encrypted Paid Room
+                        </>
+                      ) : (
+                        <>
+                          <Wallet className="w-4 h-4 text-emerald-400" />
+                          Setup Fiber Channel to Create Room
+                        </>
+                      )}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">
+                        Room ID or Invite URL
+                      </label>
+                      <input
+                        value={joinRoomId}
+                        onChange={(e) => setJoinRoomId(e.target.value)}
+                        placeholder="e.g. alpha-fiber-x9k2 or https://...?room=..."
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm font-mono focus:outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    <button
+                      onClick={() => startRoom(false)}
+                      className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <Radio className="w-4 h-4" />
+                      Connect via P2P
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {hostedRooms.length > 0 && (
+                <div className="mt-5 pt-4 border-t border-zinc-800/80 space-y-2.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-300 flex items-center gap-1.5">
+                      <RotateCcw className="w-3.5 h-3.5 text-emerald-400" />
+                      My Hosted Rooms (Local Device Only)
+                    </span>
+                    <span className="text-zinc-500 font-mono">Zero Server Storage</span>
+                  </div>
+                  <div className="space-y-2">
+                    {hostedRooms.map((r) => (
+                      <div
+                        key={r.roomId}
+                        className="rounded-xl bg-zinc-950/90 border border-zinc-800 px-3 py-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-zinc-100 truncate">
+                            {r.title}
+                          </div>
+                          <div className="text-[10px] font-mono text-zinc-500 truncate">
+                            #{r.roomId} · {r.ticketPriceCkb} CKB
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => startRoom(true, r)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium transition cursor-pointer"
+                          >
+                            Resume Hosting
+                          </button>
+                          <button
+                            onClick={() => destroyHostedRoomLocal(r.roomId)}
+                            title="Permanently burn local roomKey"
+                            className="p-1.5 rounded-lg bg-zinc-900 hover:bg-red-500/20 border border-zinc-800 hover:border-red-500/35 text-zinc-400 hover:text-red-300 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </main>
+      ) : (
+        /* Active Room Layout */
+        <main className="flex-1 grid lg:grid-cols-12 min-h-0">
+          {/* Chat Column */}
+          <section className="lg:col-span-8 flex flex-col border-r border-zinc-800/80 min-h-[calc(100vh-3.5rem)]">
+            {/* Room Header */}
+            <div className="px-5 py-3.5 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 bg-zinc-900/30">
+              <div>
+                <div className="flex items-center gap-2">
+                  {unlocked ? (
+                    <Unlock className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Lock className="w-4 h-4 text-amber-400" />
+                  )}
+                  <h2 className="font-semibold text-sm">
+                    {roomMeta?.title || `Room #${activeRoomId}`}
+                  </h2>
+                  {isHost && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      HOST
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  {roomMeta?.description || 'Connecting to host via Nostr WebRTC relays…'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400">
+                  <Users className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{peers.length + 1} online</span>
+                </div>
+                <button
+                  onClick={copyShareLink}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs transition cursor-pointer"
+                >
+                  {copiedLink ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-400">Copied Link</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-zinc-400" />
+                      <span>Invite Link</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Locked Paywall Gate OR Unlocked Chat Stream */}
+            {!unlocked ? (
+              <div className="flex-1 flex items-center justify-center p-6">
+                <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-center space-y-5">
+                  <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                    <Lock className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-semibold">
+                      {roomMeta ? roomMeta.title : 'Discovering P2P Host…'}
+                    </h3>
+                    <p className="text-xs text-zinc-400 mt-1.5">
+                      {roomMeta
+                        ? roomMeta.description
+                        : 'Waiting for the room host to announce metadata over WebRTC. Make sure the host tab is open.'}
+                    </p>
+                  </div>
+
+                  {roomMeta && (
+                    <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-4 space-y-2 text-left text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Host</span>
+                        <span className="font-medium text-zinc-200">{roomMeta.hostName}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Entry Ticket</span>
+                        <span className="font-mono font-semibold text-emerald-400">
+                          {roomMeta.ticketPriceCkb} CKB
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Encryption</span>
+                        <span className="font-mono text-zinc-300">AES-256-GCM + ECDH</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {roomMeta && !ticketInvoice && (
+                    <button
+                      onClick={handleRequestTicket}
+                      disabled={requestingTicket}
+                      className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <Zap className="w-4 h-4" />
+                      {requestingTicket
+                        ? 'Requesting Fiber Invoice from Host…'
+                        : `Request Ticket Invoice (${roomMeta.ticketPriceCkb} CKB)`}
+                    </button>
+                  )}
+
+                  {ticketInvoice && (
+                    <div className="space-y-3 text-left">
+                      <div className="p-3 rounded-xl bg-zinc-950 border border-emerald-500/30 space-y-2.5">
+                        <div className="text-[11px] text-emerald-400 font-medium flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Fiber Invoice Ready (Scan or Pay via LSP)
+                        </div>
+                        <div className="flex justify-center bg-white p-2.5 rounded-xl w-fit mx-auto">
+                          <QRCodeSVG value={ticketInvoice.invoiceAddress} size={148} />
+                        </div>
+                        <div className="font-mono text-[10px] text-zinc-400 break-all max-h-16 overflow-y-auto">
+                          {ticketInvoice.invoiceAddress}
+                        </div>
+                      </div>
+                      <button
+                        onClick={handlePayTicket}
+                        disabled={payingTicket}
+                        className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <Zap className="w-4 h-4" />
+                        {payingTicket
+                          ? 'Paying via Fiber & Waiting for roomKey…'
+                          : isFiberReady
+                            ? `Pay ${ticketInvoice.ticketPriceCkb} CKB to Unlock`
+                            : 'Setup Fiber Channel to Pay'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Messages */}
+                <div className="flex-1 overflow-y-auto p-5 space-y-3">
+                  {messages.length === 0 && (
+                    <div className="h-full flex flex-col items-center justify-center text-center text-zinc-500 text-xs space-y-2 py-12">
+                      <ShieldCheck className="w-8 h-8 text-emerald-500/50" />
+                      <p>Room unlocked! All messages are encrypted end-to-end with AES-256-GCM.</p>
+                      <p>Share the Invite Link above in a second tab to test the Fiber ticket paywall.</p>
+                    </div>
+                  )}
+                  {messages.map((m) => {
+                    const mine = m.senderPeerId === 'me'
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
+                      >
+                        <div className="flex items-center gap-2 mb-1 px-1">
+                          <span className="text-[11px] font-medium text-zinc-400">
+                            {m.senderName}
+                          </span>
+                          <span className="text-[10px] text-zinc-600 font-mono">
+                            {new Date(m.sentAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <div
+                          className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                            mine
+                              ? 'bg-emerald-500/20 border border-emerald-500/30 text-zinc-100 rounded-tr-sm'
+                              : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-tl-sm'
+                          }`}
+                        >
+                          <div>{m.text}</div>
+                          <div className="mt-1.5 flex items-center justify-between gap-3">
+                            {m.tipCount > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded-full">
+                                <Zap className="w-2.5 h-2.5" />
+                                {m.tipTotalCkb} CKB ({m.tipCount})
+                              </span>
+                            ) : (
+                              <span />
+                            )}
+                            {!mine && m.senderPeerId !== 'peer' && (
+                              <button
+                                onClick={() => handleTip(m)}
+                                disabled={tippingMsgId === m.id}
+                                className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-400 hover:text-amber-300 hover:bg-amber-500/10 px-1.5 py-0.5 rounded transition cursor-pointer disabled:opacity-40"
+                                title="Instant 0.1 CKB micro-tip over Fiber Network"
+                              >
+                                <Zap className="w-2.5 h-2.5" />
+                                {tippingMsgId === m.id ? 'Tipping…' : 'Tip 0.1 CKB'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Composer */}
+                <form
+                  onSubmit={handleSend}
+                  className="p-4 border-t border-zinc-800/80 bg-zinc-950 flex items-center gap-2"
+                >
+                  <input
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="Write an end-to-end encrypted message…"
+                    className="flex-1 px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!draft.trim()}
+                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold text-sm flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                    Send
+                  </button>
+                </form>
+              </>
+            )}
+          </section>
+
+          {/* Right Sidebar: Live Privacy & Fiber Payment Audit */}
+          <aside className="lg:col-span-4 bg-zinc-900/20 flex flex-col max-h-[calc(100vh-3.5rem)]">
+            <div className="px-4 py-3.5 border-b border-zinc-800/80 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                Live Privacy &amp; Fiber Audit
+              </div>
+              <span className="text-[10px] font-mono text-emerald-400">
+                LIVE LSP
+              </span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {auditLogs.map((log) => (
+                <div
+                  key={log.id}
+                  className="rounded-xl border border-zinc-800/80 bg-zinc-950/80 p-3 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
+                        log.kind === 'fiber'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : log.kind === 'crypto'
+                            ? 'bg-violet-500/15 text-violet-300'
+                            : 'bg-sky-500/15 text-sky-300'
+                      }`}
+                    >
+                      {log.kind}
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-600">
+                      {new Date(log.time).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <div className="text-zinc-200">{log.summary}</div>
+                  {log.detail && (
+                    <div className="font-mono text-[10px] text-zinc-500 break-all">
+                      {log.detail}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </aside>
+        </main>
+      )}
+
+      {/* Fiber LSP Settings Modal */}
+      {showSettings && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-sm flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-emerald-400" />
+                Fiber Hosted LSP Settings
+              </h3>
+              <button
+                onClick={() => setShowSettings(false)}
+                className="text-xs text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {lspPublicStatus?.online && (
+                <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between text-emerald-300 font-medium">
+                    <span>{lspPublicStatus.node_name || 'Fiber LSP'} ({lspPublicStatus.version})</span>
+                    <span className="font-mono text-[10px]">
+                      {lspPublicStatus.peers_count} peers · {lspPublicStatus.registered_tenants} tenants
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10px] text-zinc-400 truncate">
+                    Node: {lspPublicStatus.public_node_id}
+                  </div>
+                  <div className="pt-1.5 border-t border-emerald-500/20 flex items-center justify-between font-mono text-[11px]">
+                    <span className="text-zinc-300">
+                      Channels: <strong className="text-emerald-300">{nodeStatus.channelCount}</strong>
+                    </span>
+                    <span className="text-emerald-400">
+                      Send: {formatCkb(nodeStatus.localBalanceShannons)}
+                    </span>
+                    <span className="text-sky-400">
+                      Recv: {formatCkb(nodeStatus.remoteBalanceShannons)}
+                    </span>
+                  </div>
+                  {signerError && (
+                    <div className="mt-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1.5 text-[10px] font-mono text-amber-300 break-all">
+                      Signer: {signerError}
+                    </div>
+                  )}
+                  {nodeStatus.channelCount > 0 && nodeStatus.remoteBalanceShannons === 0n && (
+                    <button
+                      onClick={handleActivateInbound}
+                      disabled={activatingInbound}
+                      className="w-full mt-1.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                    >
+                      {activatingInbound
+                        ? 'Activating 20 CKB Receive Capacity (Signing)…'
+                        : '⚡ Activate 20 CKB Receive Capacity (Required for Hosts)'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Fiber LSP RPC URL
+                </label>
+                <input
+                  value={fiberConfig.rpcUrl}
+                  onChange={(e) =>
+                    setFiberConfig((c) => ({ ...c, rpcUrl: e.target.value }))
+                  }
+                  placeholder="https://fiber-lsp.nervos.eu.cc"
+                  className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono"
+                />
+              </div>
+
+              <button
+                onClick={handleRegisterTenant}
+                disabled={registeringTenant}
+                className="w-full py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {registeringTenant
+                  ? 'Signing RootSigner Proof & Registering…'
+                  : tenantId
+                    ? `Refresh Tenant Token (${tenantId.slice(0, 10)}…)`
+                    : '1. Register Non-Custodial Tenant'}
+              </button>
+
+              {/* Step 2: Deposit CKB via JoyID / MetaMask (CCC) to open private Fiber channel */}
+              <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-zinc-200 flex items-center gap-1.5">
+                    <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-400" />
+                    2. Deposit CKB to Fiber Channel
+                  </span>
+                  <a
+                    href="https://faucet.nervos.org/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[10px] text-emerald-400 hover:underline flex items-center gap-0.5"
+                  >
+                    Faucet <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                </div>
+
+                {cccSigner ? (
+                  <div className="text-[11px] bg-zinc-900 rounded-lg p-2 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-400 font-mono truncate max-w-[190px]">
+                        {ckbAddress || 'Connected'}
+                      </span>
+                      <button
+                        onClick={() => disconnectWallet()}
+                        className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                    <div className="text-emerald-400 font-mono">
+                      L1 Balance: {ckbBalance ? `${Number(ckbBalance).toFixed(2)} CKB` : '…'}
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => openWalletModal()}
+                    className="w-full py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+                  >
+                    Connect CKB Wallet (JoyID / MetaMask)
+                  </button>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min="100"
+                    step="50"
+                    value={depositAmountCkb}
+                    onChange={(e) => setDepositAmountCkb(e.target.value)}
+                    className="w-28 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono"
+                  />
+                  <button
+                    onClick={handleDepositAndOpenChannel}
+                    disabled={depositing || confirmingChannel}
+                    className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs transition cursor-pointer"
+                  >
+                    {depositing
+                      ? 'Opening Channel…'
+                      : confirmingChannel
+                        ? 'Confirming on CKB…'
+                        : cccSigner
+                          ? `Deposit ${depositAmountCkb} CKB`
+                          : 'Connect & Deposit'}
+                  </button>
+                </div>
+
+                {depositProgress && (
+                  <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-2 space-y-0.5">
+                    <div>{depositProgress.message}</div>
+                    {depositProgress.txHash && (
+                      <div className="font-mono text-[10px] text-zinc-400 break-all">
+                        Tx: {depositProgress.txHash}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {errorBanner && (
+                  <div className="text-[11px] text-red-300 bg-red-950/60 border border-red-800/60 rounded-lg p-2 break-all">
+                    {errorBanner}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Tenant Biscuit Token (30-day)
+                </label>
+                <input
+                  value={fiberConfig.biscuitToken || ''}
+                  onChange={(e) =>
+                    setFiberConfig((c) => ({ ...c, biscuitToken: e.target.value }))
+                  }
+                  placeholder="Click button above or paste Biscuit token"
+                  className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono"
+                />
+              </div>
+              {nodeStatus.error && (
+                <p className="text-xs text-amber-400 break-all">{nodeStatus.error}</p>
+              )}
+            </div>
+
+            <button
+              onClick={() => {
+                fiberClient.getStatus().then(setNodeStatus)
+                setShowSettings(false)
+              }}
+              className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer"
+            >
+              Save &amp; Test Connection
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
