@@ -135,11 +135,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_18(arg0, arg1, arg2) {
-    wasm.closure183_externref_shim(arg0, arg1, arg2);
+    wasm.closure189_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_48(arg0, arg1, arg2, arg3) {
-    wasm.closure319_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_49(arg0, arg1, arg2, arg3) {
+    wasm.closure324_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const WasmLspSignerFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -306,6 +306,22 @@ export class WasmLspSigner {
         return ret;
     }
     /**
+     * Authorize cooperative channel close using the exact serialized size of the closing tx.
+     * Safety cap: rejects any closing fee above 0.1 CKB (10_000_000 shannons).
+     * @param {string} channel_id_hex
+     * @param {string} status_json
+     * @param {number} fee_rate_shannons_per_kb
+     * @returns {Promise<string>}
+     */
+    authorize_close_from_status(channel_id_hex, status_json, fee_rate_shannons_per_kb) {
+        const ptr0 = passStringToWasm0(channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(status_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmlspsigner_authorize_close_from_status(this.__wbg_ptr, ptr0, len0, ptr1, len1, fee_rate_shannons_per_kb);
+        return ret;
+    }
+    /**
      * @returns {string}
      */
     root_key_hex() {
@@ -458,7 +474,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_48(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_49(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -517,8 +533,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper1078 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 184, __wbg_adapter_18);
+    imports.wbg.__wbindgen_closure_wrapper1084 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 190, __wbg_adapter_18);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

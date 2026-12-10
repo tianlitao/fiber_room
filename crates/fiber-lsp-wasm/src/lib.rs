@@ -18,9 +18,9 @@ use fiber_json_types::{
     OpenChannelWithExternalFundingResult,
 };
 use fiber_lsp_sdk::{
-    FundingVerifier, HostedSession, HostedSessionState, OpeningNetwork, OpeningPersistence,
-    PaymentAuthorization, ProcessOutcome, RootKey, RootSigner, SessionError, SignerStore,
-    SubmitParams, TenantOpeningRpc,
+    CloseAuthorization, FundingVerifier, HostedSession, HostedSessionState, OpeningNetwork,
+    OpeningPersistence, PaymentAuthorization, ProcessOutcome, RootKey, RootSigner, SessionError,
+    SignerStore, SubmitParams, TenantOpeningRpc,
 };
 use fiber_types::{Hash256, HashAlgorithm};
 use wasm_bindgen::prelude::*;
@@ -419,6 +419,52 @@ impl WasmLspSigner {
             .await
             .map_err(js_err)?;
         Ok(())
+    }
+
+    /// Authorize cooperative channel close using the exact serialized size of the closing tx.
+    /// Safety cap: rejects any closing fee above 0.1 CKB (10_000_000 shannons).
+    pub async fn authorize_close_from_status(
+        &mut self,
+        channel_id_hex: String,
+        status_json: String,
+        fee_rate_shannons_per_kb: f64,
+    ) -> Result<String, JsValue> {
+        let channel_id = parse_hash256(&channel_id_hex)?;
+        let status: ChannelSigningStatus = serde_json::from_str(&status_json).map_err(js_err)?;
+        let ChannelSigningStatus::SignatureRequired { content, .. } = status else {
+            return Err(js_err("expected SignatureRequired for cooperative close"));
+        };
+        let tx_json = match content.content {
+            fiber_json_types::Musig2SignableContent::CooperativeCloseTransaction { transaction } => {
+                transaction
+            }
+            _ => return Err(js_err("expected CooperativeCloseTransaction")),
+        };
+        let tx_packed: ckb_types::packed::Transaction = tx_json.into();
+        let tx_with_witness = tx_packed
+            .into_view()
+            .as_advanced_builder()
+            .set_witnesses(vec![[0u8; 112].pack()])
+            .build();
+        let tx_size = tx_with_witness.data().serialized_size_in_block() as u64;
+        let fee_rate = fee_rate_shannons_per_kb as u64;
+        // CKB FeeRate::fee rounds up: (tx_size * fee_rate + 999) / 1000
+        let fee = (tx_size as u128 * fee_rate as u128)
+            .div_ceil(1000) as u64;
+        if fee == 0 || fee > 10_000_000 {
+            return Err(js_err(format!("unexpected close fee: {fee} shannons")));
+        }
+
+        let signer = self.session.channel_signer(channel_id).await.map_err(js_err)?;
+        signer
+            .authorize_close(CloseAuthorization {
+                fee,
+                local_fee_share: fee,
+                remote_fee_share: 0,
+            })
+            .await
+            .map_err(js_err)?;
+        Ok(fee.to_string())
     }
 
     /// Process a `get_channel_signing_status` or `channel_signing` WS notification and return

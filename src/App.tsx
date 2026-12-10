@@ -3,9 +3,11 @@ import { ccc } from '@ckb-ccc/connector-react'
 import { QRCodeSVG } from 'qrcode.react'
 import {
   ArrowDownToLine,
+  ArrowRightLeft,
   Check,
   Copy,
   ExternalLink,
+  Gift,
   KeyRound,
   Lock,
   LogOut,
@@ -42,6 +44,7 @@ import {
   FiberP2PRoom,
   type AuditLogEntry,
   type DecryptedChatMessage,
+  type RoomMember,
   type RoomMeta,
 } from './lib/p2pRoom'
 
@@ -76,6 +79,7 @@ interface RoomSessionState {
   meta: RoomMeta | null
   unlocked: boolean
   peers: string[]
+  members: RoomMember[]
   messages: DecryptedChatMessage[]
   auditLogs: AuditLogEntry[]
   ticketInvoice: {
@@ -180,6 +184,8 @@ export default function App() {
   const [depositAmountCkb, setDepositAmountCkb] = useState('200')
   const [depositing, setDepositing] = useState(false)
   const [activatingInbound, setActivatingInbound] = useState(false)
+  const [closingChannels, setClosingChannels] = useState(false)
+  const [closeNotice, setCloseNotice] = useState<string | null>(null)
   const [confirmingChannel, setConfirmingChannel] = useState(false)
   const [depositProgress, setDepositProgress] = useState<DepositProgress | null>(null)
   const [signerError, setSignerError] = useState<string | null>(null)
@@ -219,9 +225,19 @@ export default function App() {
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
 
-  // Chat composer & emoji picker state
+  // Chat composer, emoji picker, @transfer & red packet popovers
   const [draft, setDraft] = useState('')
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
+  const [showTransferPopover, setShowTransferPopover] = useState(false)
+  const [transferTargetPeerId, setTransferTargetPeerId] = useState('')
+  const [transferAmountCkb, setTransferAmountCkb] = useState('1')
+  const [sendingTransfer, setSendingTransfer] = useState(false)
+  const [showRedPacketPopover, setShowRedPacketPopover] = useState(false)
+  const [rpTotalCkb, setRpTotalCkb] = useState('3')
+  const [rpCount, setRpCount] = useState('2')
+  const [rpGreeting, setRpGreeting] = useState('CKB Fiber to the moon! 🚀')
+  const [sendingRedPacket, setSendingRedPacket] = useState(false)
+  const [claimingPacketId, setClaimingPacketId] = useState<string | null>(null)
   const [tippingMsgId, setTippingMsgId] = useState<string | null>(null)
   const [copiedLink, setCopiedLink] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
@@ -233,6 +249,7 @@ export default function App() {
   const roomMeta = activeSession?.meta ?? null
   const unlocked = activeSession?.unlocked ?? false
   const peers = activeSession?.peers ?? []
+  const members = activeSession?.members ?? []
   const messages = activeSession?.messages ?? []
   const auditLogs = activeSession?.auditLogs ?? []
   const ticketInvoice = activeSession?.ticketInvoice ?? null
@@ -422,6 +439,15 @@ export default function App() {
 
   const isFiberReady = nodeStatus.online && nodeStatus.channelCount > 0
   const hasRecvCapacity = nodeStatus.remoteBalanceShannons > 0n
+  const canSendCkb = isFiberReady && nodeStatus.localBalanceShannons > 0n
+  const receivableMembers = members.filter((m) => m.canReceive)
+
+  // Broadcast live receive-readiness to all active rooms whenever channel balance changes
+  useEffect(() => {
+    for (const room of roomsRef.current.values()) {
+      room.setCanReceive(hasRecvCapacity)
+    }
+  }, [hasRecvCapacity])
 
   const saveHostedRoomLocal = (entry: SavedHostedRoom) => {
     setHostedRooms((prev) => {
@@ -479,6 +505,8 @@ export default function App() {
   const selectRoom = (roomId: string | null) => {
     setSelectedRoomId(roomId)
     setShowEmojiPicker(false)
+    setShowTransferPopover(false)
+    setShowRedPacketPopover(false)
     const url = new URL(window.location.href)
     if (roomId) {
       url.searchParams.set('room', roomId)
@@ -534,6 +562,7 @@ export default function App() {
       meta: null,
       unlocked: false,
       peers: [],
+      members: [],
       messages: [],
       auditLogs: [],
       ticketInvoice: null,
@@ -551,9 +580,11 @@ export default function App() {
       roomId: cleanId,
       isHost: asHost,
       displayName: effectiveName,
+      canReceive: hasRecvCapacity,
       fiber: fiberClient,
       callbacks: {
         onPeersChange: (p) => updateRoomState(cleanId, (cur) => ({ ...cur, peers: p })),
+        onMembersChange: (m) => updateRoomState(cleanId, (cur) => ({ ...cur, members: m })),
         onRoomMeta: (meta) => {
           updateRoomState(cleanId, (cur) => ({
             ...cur,
@@ -621,6 +652,24 @@ export default function App() {
                 : m,
             ),
           })),
+        onRedPacketClaimed: (packetId, claim) => {
+          setErrorBanner(null)
+          fiberClient.getStatus().then(setNodeStatus)
+          updateRoomState(cleanId, (cur) => ({
+            ...cur,
+            messages: cur.messages.map((m) => {
+              if (m.kind !== 'redpacket' || m.redPacket?.packetId !== packetId) return m
+              if (m.redPacket.claims.some((c) => c.paymentHash === claim.paymentHash)) return m
+              return {
+                ...m,
+                redPacket: {
+                  ...m.redPacket,
+                  claims: [...m.redPacket.claims, claim],
+                },
+              }
+            }),
+          }))
+        },
         onAudit: (entry) =>
           updateRoomState(cleanId, (cur) => ({
             ...cur,
@@ -707,6 +756,35 @@ export default function App() {
     }
   }
 
+  const handleCloseChannels = async () => {
+    if (!window.confirm('Cooperatively close open Fiber channel(s) and withdraw your CKB balance + reserve back to your L1 CKB wallet?')) {
+      return
+    }
+    setClosingChannels(true)
+    setCloseNotice(null)
+    setErrorBanner(null)
+    try {
+      const res = await lspSignerRef.current!.closeAllChannels((msg) => {
+        setCloseNotice(msg)
+      })
+      setSignerError(null)
+      const st = await fiberClient.getStatus()
+      setNodeStatus(st)
+      if (cccSigner) {
+        cccSigner.getBalance().then((bal) => setCkbBalance(ccc.fixedPointToString(bal))).catch(() => {})
+      }
+      setCloseNotice(
+        `✅ Closed ${res.closedCount} channel(s)! Your CKB balance (+ 99 CKB reserve) is returning to your L1 wallet (~15s).`,
+      )
+    } catch (err) {
+      setErrorBanner(
+        `Close channel failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    } finally {
+      setClosingChannels(false)
+    }
+  }
+
   const handlePayTicket = async () => {
     if (!ticketInvoice || !selectedRoomId) return
     const targetRoom = selectedRoomId
@@ -770,6 +848,80 @@ export default function App() {
       setErrorBanner(err instanceof Error ? err.message : String(err))
     } finally {
       setTippingMsgId(null)
+    }
+  }
+
+  const handleDirectTransfer = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRoomId) return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
+    const recipient =
+      receivableMembers.find((m) => m.peerId === transferTargetPeerId) ||
+      receivableMembers[0]
+    if (!recipient) {
+      setErrorBanner('No online member with an active Fiber receive channel.')
+      return
+    }
+    const amt = parseFloat(transferAmountCkb)
+    if (!amt || amt <= 0) {
+      setErrorBanner('Enter a valid CKB amount.')
+      return
+    }
+    setSendingTransfer(true)
+    setErrorBanner(null)
+    try {
+      await p2p.sendDirectTransfer(recipient.peerId, recipient.displayName, amt)
+      setShowTransferPopover(false)
+      fiberClient.getStatus().then(setNodeStatus)
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSendingTransfer(false)
+    }
+  }
+
+  const handleSendRedPacket = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!selectedRoomId) return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
+    const total = parseFloat(rpTotalCkb)
+    const count = Math.max(1, Math.min(20, parseInt(rpCount, 10) || 1))
+    if (!total || total < count * 0.1) {
+      setErrorBanner(`Total CKB must be at least ${(count * 0.1).toFixed(1)} CKB for ${count} shares.`)
+      return
+    }
+    setSendingRedPacket(true)
+    setErrorBanner(null)
+    try {
+      await p2p.sendRedPacket(total, count, rpGreeting)
+      setShowRedPacketPopover(false)
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSendingRedPacket(false)
+    }
+  }
+
+  const handleClaimRedPacket = async (packetId: string, senderPeerId: string) => {
+    if (!selectedRoomId) return
+    const p2p = roomsRef.current.get(selectedRoomId)
+    if (!p2p) return
+    if (!hasRecvCapacity) {
+      setShowSettings(true)
+      setErrorBanner('Activate 20 CKB Receive Capacity first so your channel can receive Red Packet payouts!')
+      return
+    }
+    setClaimingPacketId(packetId)
+    setErrorBanner(null)
+    try {
+      await p2p.claimRedPacket(packetId, senderPeerId)
+      fiberClient.getStatus().then(setNodeStatus)
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err))
+    } finally {
+      setClaimingPacketId(null)
     }
   }
 
@@ -1444,12 +1596,7 @@ export default function App() {
                   )}
                   {messages.map((m) => {
                     const mine = m.senderPeerId === 'me'
-                    const connectedRooms = Object.values(roomStates).sort(
-    (a, b) => b.lastActivityAt - a.lastActivityAt,
-  )
-  const offlineHostedRooms = hostedRooms.filter((r) => !roomStates[r.roomId])
-
-  return (
+                    return (
                       <div
                         key={m.id}
                         className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
@@ -1462,44 +1609,150 @@ export default function App() {
                             {new Date(m.sentAt).toLocaleTimeString()}
                           </span>
                         </div>
-                        <div
-                          className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                            mine
-                              ? 'bg-emerald-500/20 border border-emerald-500/30 text-zinc-100 rounded-tr-sm'
-                              : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-tl-sm'
-                          }`}
-                        >
-                          <div
-                            className={
-                              isEmojiOnly(m.text)
-                                ? 'text-2xl leading-snug tracking-wide'
-                                : 'whitespace-pre-wrap break-words'
-                            }
-                          >
-                            {m.text}
-                          </div>
-                          <div className="mt-1.5 flex items-center justify-between gap-3">
-                            {m.tipCount > 0 ? (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded-full">
-                                <Zap className="w-2.5 h-2.5" />
-                                {m.tipTotalCkb} CKB ({m.tipCount})
+
+                        {m.kind === 'transfer' && m.transfer ? (
+                          <div className="max-w-[85%] w-72 rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/20 via-emerald-950/60 to-zinc-900 p-3.5 shadow-lg space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                                <Zap className="w-3.5 h-3.5 text-amber-300" />
+                                Fiber Transfer
                               </span>
-                            ) : (
-                              <span />
-                            )}
-                            {!mine && m.senderPeerId !== 'peer' && (
-                              <button
-                                onClick={() => handleTip(m)}
-                                disabled={tippingMsgId === m.id}
-                                className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-400 hover:text-amber-300 hover:bg-amber-500/10 px-1.5 py-0.5 rounded transition cursor-pointer disabled:opacity-40"
-                                title="Instant 0.1 CKB micro-tip over Fiber Network"
-                              >
-                                <Zap className="w-2.5 h-2.5" />
-                                {tippingMsgId === m.id ? 'Tipping…' : 'Tip 0.1 CKB'}
-                              </button>
-                            )}
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200">
+                                SETTLED
+                              </span>
+                            </div>
+                            <div className="text-sm text-zinc-100">
+                              <span className="font-semibold text-emerald-300">
+                                @{m.transfer.toName}
+                              </span>{' '}
+                              received{' '}
+                              <span className="font-mono font-bold text-amber-300">
+                                {m.transfer.amountCkb} CKB
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-mono text-zinc-400 truncate">
+                              tx: {m.transfer.paymentHash.slice(0, 22)}…
+                            </div>
                           </div>
-                        </div>
+                        ) : m.kind === 'redpacket' && m.redPacket ? (
+                          (() => {
+                            const rp = m.redPacket
+                            const claimedCount = rp.claims.length
+                            const isEmpty = claimedCount >= rp.count
+                            const myClaim = rp.claims.find(
+                              (c) => c.claimerName === (activeSession?.displayName || displayName),
+                            )
+                            const isMyPacket = rp.senderPeerId === 'me'
+                            return (
+                              <div className="max-w-[85%] w-76 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-red-600/85 via-red-700/85 to-amber-700/75 p-4 shadow-xl space-y-3 text-white">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="w-10 h-10 rounded-xl bg-amber-400/25 border border-amber-300/50 flex items-center justify-center text-xl shrink-0">
+                                      🧧
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="text-sm font-semibold leading-snug truncate">
+                                        {rp.greeting}
+                                      </div>
+                                      <div className="text-[11px] text-amber-200/90 font-mono">
+                                        {rp.totalCkb} CKB · {claimedCount}/{rp.count} claimed
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {!isMyPacket && !myClaim && !isEmpty && (
+                                  <button
+                                    onClick={() => handleClaimRedPacket(rp.packetId, rp.senderPeerId)}
+                                    disabled={claimingPacketId === rp.packetId}
+                                    className="w-full py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-red-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow transition cursor-pointer"
+                                  >
+                                    <Zap className="w-3.5 h-3.5" />
+                                    {claimingPacketId === rp.packetId
+                                      ? 'Grabbing via Fiber…'
+                                      : 'Grab Red Packet ⚡'}
+                                  </button>
+                                )}
+
+                                {myClaim && (
+                                  <div className="rounded-lg bg-black/25 border border-amber-300/30 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium text-center">
+                                    🎉 You grabbed {myClaim.amountCkb} CKB via Fiber!
+                                  </div>
+                                )}
+
+                                {isMyPacket && !isEmpty && (
+                                  <div className="text-[11px] text-amber-100/80 text-center bg-black/20 rounded-lg py-1">
+                                    Waiting for members to grab ({rp.count - claimedCount} left)
+                                  </div>
+                                )}
+
+                                {isEmpty && !myClaim && (
+                                  <div className="text-[11px] text-amber-100/80 text-center bg-black/25 rounded-lg py-1">
+                                    All {rp.count} shares claimed
+                                  </div>
+                                )}
+
+                                {rp.claims.length > 0 && (
+                                  <div className="pt-2 border-t border-white/15 space-y-1">
+                                    {rp.claims.map((c) => (
+                                      <div
+                                        key={c.paymentHash}
+                                        className="flex items-center justify-between text-[11px] text-amber-100/90"
+                                      >
+                                        <span className="truncate">{c.claimerName}</span>
+                                        <span className="font-mono font-semibold text-amber-200">
+                                          +{c.amountCkb} CKB ⚡
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })()
+                        ) : (
+                          <div
+                            className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                              mine
+                                ? 'bg-emerald-500/20 border border-emerald-500/30 text-zinc-100 rounded-tr-sm'
+                                : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-tl-sm'
+                            }`}
+                          >
+                            <div
+                              className={
+                                isEmojiOnly(m.text)
+                                  ? 'text-2xl leading-snug tracking-wide'
+                                  : 'whitespace-pre-wrap break-words'
+                              }
+                            >
+                              {m.text}
+                            </div>
+                            <div className="mt-1.5 flex items-center justify-between gap-3">
+                              {m.tipCount > 0 ? (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded-full">
+                                  <Zap className="w-2.5 h-2.5" />
+                                  {m.tipTotalCkb} CKB ({m.tipCount})
+                                </span>
+                              ) : (
+                                <span />
+                              )}
+                              {!mine &&
+                                m.senderPeerId !== 'peer' &&
+                                canSendCkb &&
+                                members.some((mem) => mem.peerId === m.senderPeerId && mem.canReceive) && (
+                                <button
+                                  onClick={() => handleTip(m)}
+                                  disabled={tippingMsgId === m.id}
+                                  className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-400 hover:text-amber-300 hover:bg-amber-500/10 px-1.5 py-0.5 rounded transition cursor-pointer disabled:opacity-40"
+                                  title="Instant 0.1 CKB micro-tip over Fiber Network"
+                                >
+                                  <Zap className="w-2.5 h-2.5" />
+                                  {tippingMsgId === m.id ? 'Tipping…' : 'Tip 0.1 CKB'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )
                   })}
@@ -1541,13 +1794,192 @@ export default function App() {
                       ))}
                     </div>
                   )}
+                  {showTransferPopover && (
+                    <form
+                      onSubmit={handleDirectTransfer}
+                      className="absolute bottom-full left-4 mb-2 w-72 rounded-2xl border border-emerald-500/35 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
+                    >
+                      <div className="flex items-center justify-between text-xs font-semibold text-emerald-300">
+                        <span className="flex items-center gap-1.5">
+                          <ArrowRightLeft className="w-3.5 h-3.5" />
+                          Send CKB to Member
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowTransferPopover(false)}
+                          className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {!canSendCkb ? (
+                        <div className="space-y-2.5">
+                          <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded-lg p-2.5">
+                            Your Fiber channel balance is <strong>0 CKB</strong>. Open a Fiber channel first to send CKB.
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowTransferPopover(false)
+                              setShowSettings(true)
+                            }}
+                            className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer"
+                          >
+                            Open Fiber Channel
+                          </button>
+                        </div>
+                      ) : receivableMembers.length === 0 ? (
+                        <div className="text-[11px] text-zinc-400">
+                          No online members currently have an active Fiber channel with receive capacity.
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">
+                              Recipient (@member)
+                            </label>
+                            <select
+                              value={
+                                receivableMembers.some((m) => m.peerId === transferTargetPeerId)
+                                  ? transferTargetPeerId
+                                  : receivableMembers[0]?.peerId || ''
+                              }
+                              onChange={(e) => setTransferTargetPeerId(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100"
+                            >
+                              {receivableMembers.map((mem) => (
+                                <option key={mem.peerId} value={mem.peerId}>
+                                  @{mem.displayName} {mem.isHost ? '(Host)' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">
+                              Amount (CKB)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0.1"
+                              value={transferAmountCkb}
+                              onChange={(e) => setTransferAmountCkb(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-100"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={sendingTransfer}
+                            className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            {sendingTransfer
+                              ? 'Settling via Fiber…'
+                              : `Send ${transferAmountCkb || 0} CKB`}
+                          </button>
+                        </>
+                      )}
+                    </form>
+                  )}
+
+                  {showRedPacketPopover && (
+                    <form
+                      onSubmit={handleSendRedPacket}
+                      className="absolute bottom-full left-4 mb-2 w-76 rounded-2xl border border-amber-500/40 bg-zinc-900/95 backdrop-blur shadow-2xl p-3.5 space-y-3 z-30"
+                    >
+                      <div className="flex items-center justify-between text-xs font-semibold text-amber-300">
+                        <span className="flex items-center gap-1.5">
+                          <Gift className="w-3.5 h-3.5 text-red-400" />
+                          Drop Fiber Red Packet 🧧
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowRedPacketPopover(false)}
+                          className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {!canSendCkb ? (
+                        <div className="space-y-2.5">
+                          <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded-lg p-2.5">
+                            Your Fiber channel balance is <strong>0 CKB</strong>. Open a Fiber channel first to drop a Red Packet.
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowRedPacketPopover(false)
+                              setShowSettings(true)
+                            }}
+                            className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer"
+                          >
+                            Open Fiber Channel
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] text-zinc-400 mb-1">
+                            Total CKB
+                          </label>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0.1"
+                            value={rpTotalCkb}
+                            onChange={(e) => setRpTotalCkb(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] text-zinc-400 mb-1">
+                            Shares (份数)
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="20"
+                            value={rpCount}
+                            onChange={(e) => setRpCount(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-100"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-1">
+                          Greeting
+                        </label>
+                        <input
+                          value={rpGreeting}
+                          onChange={(e) => setRpGreeting(e.target.value)}
+                          placeholder="CKB Fiber to the moon! 🚀"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={sendingRedPacket}
+                        className="w-full py-2 rounded-xl bg-gradient-to-r from-red-500 to-amber-500 hover:from-red-400 hover:to-amber-400 disabled:opacity-50 text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        🧧 {sendingRedPacket ? 'Dropping…' : `Drop ${rpTotalCkb || 0} CKB Red Packet`}
+                      </button>
+                        </>
+                      )}
+                    </form>
+                  )}
+
                   <form
                     onSubmit={handleSend}
                     className="p-4 flex items-center gap-2"
                   >
                     <button
                       type="button"
-                      onClick={() => setShowEmojiPicker((v) => !v)}
+                      onClick={() => {
+                        setShowEmojiPicker((v) => !v)
+                        setShowTransferPopover(false)
+                        setShowRedPacketPopover(false)
+                      }}
                       title="Insert emoji"
                       className={`p-2.5 rounded-xl border transition cursor-pointer ${
                         showEmojiPicker
@@ -1556,6 +1988,38 @@ export default function App() {
                       }`}
                     >
                       <Smile className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowTransferPopover((v) => !v)
+                        setShowEmojiPicker(false)
+                        setShowRedPacketPopover(false)
+                      }}
+                      title="Send CKB directly to a member (@mention)"
+                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                        showTransferPopover
+                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                          : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-emerald-300'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRedPacketPopover((v) => !v)
+                        setShowEmojiPicker(false)
+                        setShowTransferPopover(false)
+                      }}
+                      title="Drop a Fiber Red Packet in this room"
+                      className={`p-2.5 rounded-xl border transition cursor-pointer ${
+                        showRedPacketPopover
+                          ? 'bg-red-500/20 border-amber-400/50 text-amber-300'
+                          : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-amber-300'
+                      }`}
+                    >
+                      <Gift className="w-4 h-4" />
                     </button>
                     <input
                       ref={composerInputRef}
@@ -1666,9 +2130,14 @@ export default function App() {
                       Recv: {formatCkb(nodeStatus.remoteBalanceShannons)}
                     </span>
                   </div>
-                  {signerError && (
+                  {signerError && nodeStatus.channelCount > 0 && (
                     <div className="mt-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1.5 text-[10px] font-mono text-amber-300 break-all">
                       Signer: {signerError}
+                    </div>
+                  )}
+                  {closeNotice && (
+                    <div className="mt-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                      {closeNotice}
                     </div>
                   )}
                   {nodeStatus.channelCount > 0 && nodeStatus.remoteBalanceShannons === 0n && (
@@ -1680,6 +2149,17 @@ export default function App() {
                       {activatingInbound
                         ? 'Activating 20 CKB Receive Capacity (Signing)…'
                         : '⚡ Activate 20 CKB Receive Capacity (Required for Hosts)'}
+                    </button>
+                  )}
+                  {nodeStatus.channelCount > 0 && (
+                    <button
+                      onClick={handleCloseChannels}
+                      disabled={closingChannels}
+                      className="w-full mt-1.5 py-1.5 rounded-lg bg-zinc-900/90 hover:bg-red-950/60 border border-zinc-700 hover:border-red-500/40 text-zinc-300 hover:text-red-200 text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+                    >
+                      {closingChannels
+                        ? 'Signing Cooperative Close & Withdrawing…'
+                        : 'Close Channel & Withdraw CKB to L1 Wallet'}
                     </button>
                   )}
                 </div>

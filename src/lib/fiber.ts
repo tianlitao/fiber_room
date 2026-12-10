@@ -244,19 +244,19 @@ export class FiberClient {
       (current.status === 'Created' || current.status === 'Inflight') &&
       Date.now() < deadline
     ) {
-      await this.authorizer?.pollChannelSigningOnce().catch(() => {})
-      await new Promise((r) => setTimeout(r, 700))
+      await new Promise((r) => setTimeout(r, 200))
       current = await this.rpcCall<typeof sent>('get_payment', [
         { payment_hash: sent.payment_hash },
       ])
+      if (current.status === 'Created' || current.status === 'Inflight') {
+        await this.authorizer?.pollChannelSigningOnce().catch(() => {})
+      }
     }
 
     if (current.status === 'Success') {
-      // Trigger RemoveTlc(Fulfill) signing immediately so channel balances update right away
-      for (let i = 0; i < 3; i++) {
-        await this.authorizer?.pollChannelSigningOnce().catch(() => {})
-        await new Promise((r) => setTimeout(r, 500))
-      }
+      // Trigger one quick settlement poll in case WS RemoveTlc hasn't finished yet
+      await this.authorizer?.pollChannelSigningOnce().catch(() => {})
+      await new Promise((r) => setTimeout(r, 150))
     }
 
     return {

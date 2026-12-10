@@ -37,6 +37,11 @@ export class WasmLspSigner {
    * Allocate pending channel V2 signing material for `open_channel_with_external_funding`.
    */
   allocate_pending_channel(): Promise<string>;
+  /**
+   * Authorize cooperative channel close using the exact serialized size of the closing tx.
+   * Safety cap: rejects any closing fee above 0.1 CKB (10_000_000 shannons).
+   */
+  authorize_close_from_status(channel_id_hex: string, status_json: string, fee_rate_shannons_per_kb: number): Promise<string>;
   root_key_hex(): string;
   export_store_json(): string;
   export_session_json(): string;
@@ -53,6 +58,7 @@ export interface InitOutput {
   readonly wasmlspsigner_abandon_pending_channel: (a: number) => any;
   readonly wasmlspsigner_allocate_pending_channel: (a: number) => any;
   readonly wasmlspsigner_authorize_cancellation: (a: number, b: number, c: number, d: number, e: number) => any;
+  readonly wasmlspsigner_authorize_close_from_status: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
   readonly wasmlspsigner_authorize_fulfillment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
   readonly wasmlspsigner_authorize_inbound: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => any;
   readonly wasmlspsigner_authorize_outbound: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => any;
@@ -77,8 +83,8 @@ export interface InitOutput {
   readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;
   readonly __externref_table_dealloc: (a: number) => void;
-  readonly closure183_externref_shim: (a: number, b: number, c: any) => void;
-  readonly closure319_externref_shim: (a: number, b: number, c: any, d: any) => void;
+  readonly closure189_externref_shim: (a: number, b: number, c: any) => void;
+  readonly closure324_externref_shim: (a: number, b: number, c: any, d: any) => void;
   readonly __wbindgen_start: () => void;
 }
 

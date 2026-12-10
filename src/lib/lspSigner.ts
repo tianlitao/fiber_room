@@ -63,6 +63,11 @@ interface WasmLspSignerInstance {
     channelIdHex: string,
     paymentHashHex: string,
   ): Promise<void>
+  authorize_close_from_status(
+    channelIdHex: string,
+    statusJson: string,
+    feeRateShannonsPerKb: number,
+  ): Promise<string>
   handle_channel_status(
     channelIdHex: string,
     statusJson: string,
@@ -97,6 +102,7 @@ export class LspSignerManager {
   private onSigningError?: (err: string | null) => void
   private inboundPreimages = new Map<string, string>()
   private outboundPaymentHashes = new Set<string>()
+  private closingChannelFeeRates = new Map<string, number>()
 
   constructor(opts: {
     rpcUrl: string
@@ -353,6 +359,13 @@ export class LspSignerManager {
             // retry with an earlier wall-clock timestamp so the stale pending TLC can complete.
             const earlierNow = Math.max(1, now - 3 * 3_600_000)
             outcomeJson = await this.wasm!.handle_channel_status(channelId, statusJson, earlierNow)
+          } else if (
+            msg.includes('close fees not approved') &&
+            this.closingChannelFeeRates.has(channelId.toLowerCase())
+          ) {
+            const feeRate = this.closingChannelFeeRates.get(channelId.toLowerCase()) || 1000
+            await this.wasm!.authorize_close_from_status(channelId, statusJson, feeRate)
+            outcomeJson = await this.wasm!.handle_channel_status(channelId, statusJson, now)
           } else {
             throw err
           }
@@ -435,6 +448,64 @@ export class LspSignerManager {
     })
   }
 
+  /**
+   * Cooperatively close all open Fiber channels and withdraw local CKB balance + reserve
+   * back to the L1 CKB wallet address bound when each channel was opened.
+   */
+  async closeAllChannels(
+    onProgress?: (msg: string) => void,
+  ): Promise<{ closedCount: number }> {
+    await this.ensureInitialized()
+    const listRes = await this.tenantRpc<{
+      channels: Array<{ channel_id: string; state?: { state_name?: string } }>
+    }>('list_channels', [{ include_closed: false }])
+
+    const ready = (listRes.channels || []).filter(
+      (c) => (c.state?.state_name || '').toUpperCase() === 'CHANNEL_READY' ||
+        (c.state?.state_name || '').toLowerCase() === 'channelready',
+    )
+    if (ready.length === 0) {
+      throw new Error('No ChannelReady channels to close')
+    }
+
+    const feeRate = 1000 // 1000 shannons/KB (1 shannon/byte)
+    const feeRateHex = '0x' + feeRate.toString(16)
+    let closedCount = 0
+
+    for (const ch of ready) {
+      onProgress?.(`Initiating cooperative close for channel ${ch.channel_id.slice(0, 12)}…`)
+      this.closingChannelFeeRates.set(ch.channel_id.toLowerCase(), feeRate)
+      await this.tenantRpc('shutdown_channel', [
+        {
+          channel_id: ch.channel_id,
+          fee_rate: feeRateHex,
+          force: false,
+        },
+      ])
+      closedCount++
+    }
+
+    // Drive MuSig2 SendClosingSigned signing immediately
+    onProgress?.('Signing cooperative close transaction in WASM…')
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      await this.pollChannelSigningOnce().catch(() => {})
+      const check = await this.tenantRpc<{
+        channels: Array<{ channel_id: string; state?: { state_name?: string } }>
+      }>('list_channels', [{ include_closed: false }])
+      const stillReady = (check.channels || []).filter(
+        (c) => (c.state?.state_name || '').toUpperCase() === 'CHANNEL_READY' ||
+          (c.state?.state_name || '').toLowerCase() === 'channelready',
+      )
+      if (stillReady.length === 0) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 800))
+    }
+
+    return { closedCount }
+  }
+
   /** Poll all active channels once and submit any pending channel signatures immediately. */
   async pollChannelSigningOnce(): Promise<void> {
     if (!this.token) return
@@ -513,9 +584,16 @@ export class LspSignerManager {
       ws.onmessage = async (ev) => {
         try {
           const msg = JSON.parse(String(ev.data))
-          const notif = msg?.params?.result
-          if (notif?.channel_id && notif?.status) {
+          const raw = msg?.params?.result
+          // SubscriptionEvent is externally tagged as { type: "channel_signing", data: { channel_id, status } }
+          const notif = raw?.type === 'channel_signing' && raw?.data ? raw.data : raw
+          if (
+            notif?.channel_id &&
+            notif?.status &&
+            !JSON.stringify(notif.status).includes('NoSignatureRequired')
+          ) {
             await this.processChannelSigning(notif.channel_id, notif.status)
+            this.onSigningError?.(null)
           }
         } catch (err) {
           this.onSigningLog?.(
