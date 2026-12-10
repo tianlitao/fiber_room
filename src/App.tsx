@@ -447,6 +447,22 @@ export default function App() {
   const canSendCkb = isFiberReady && nodeStatus.localBalanceShannons > 0n
   const receivableMembers = members.filter((m) => m.canReceive)
 
+  // Auto-enter room when opening an invite link (?room=xxx)
+  const autoEnteredRef = useRef(false)
+  useEffect(() => {
+    if (!initialRoomFromUrl || autoEnteredRef.current) return
+    const savedHost = hostedRooms.find((r) => r.roomId === initialRoomFromUrl)
+    if (savedHost) {
+      if (isFiberReady && hasRecvCapacity) {
+        autoEnteredRef.current = true
+        void startRoom(true, savedHost)
+      }
+      return
+    }
+    autoEnteredRef.current = true
+    void startRoom(false, undefined, initialRoomFromUrl)
+  }, [initialRoomFromUrl, isFiberReady, hasRecvCapacity])
+
   // Broadcast live receive-readiness to all active rooms whenever channel balance changes
   useEffect(() => {
     for (const room of roomsRef.current.values()) {
