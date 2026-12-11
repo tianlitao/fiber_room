@@ -1858,8 +1858,16 @@ export default function App() {
                               (c) => c.claimerName === (activeSession?.displayName || displayName),
                             )
                             const isMyPacket = rp.senderPeerId === 'me'
+                            const senderOnline = isMyPacket || peers.includes(rp.senderPeerId)
+                            const isExpiredOffline = !isMyPacket && !myClaim && !isEmpty && !senderOnline
                             return (
-                              <div className="max-w-[88%] w-full sm:w-76 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-red-600/85 via-red-700/85 to-amber-700/75 p-3.5 sm:p-4 shadow-xl space-y-3 text-white">
+                              <div
+                                className={`max-w-[88%] w-full sm:w-76 rounded-2xl border p-3.5 sm:p-4 shadow-xl space-y-3 text-white transition ${
+                                  isExpiredOffline
+                                    ? 'border-zinc-700/80 bg-gradient-to-br from-zinc-800/90 via-zinc-900 to-zinc-900 opacity-85'
+                                    : 'border-amber-400/40 bg-gradient-to-br from-red-600/85 via-red-700/85 to-amber-700/75'
+                                }`}
+                              >
                                 <div className="flex items-start justify-between gap-2">
                                   <div className="flex items-center gap-2.5 min-w-0">
                                     <div className="w-10 h-10 rounded-xl bg-amber-400/25 border border-amber-300/50 flex items-center justify-center text-xl shrink-0">
@@ -1876,7 +1884,7 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                {!isMyPacket && !myClaim && !isEmpty && (
+                                {!isMyPacket && !myClaim && !isEmpty && senderOnline && (
                                   <button
                                     onClick={() => handleClaimRedPacket(rp.packetId, rp.senderPeerId)}
                                     disabled={claimingPacketId === rp.packetId}
@@ -1887,6 +1895,12 @@ export default function App() {
                                       ? 'Grabbing via Fiber…'
                                       : 'Grab Red Packet ⚡'}
                                   </button>
+                                )}
+
+                                {isExpiredOffline && (
+                                  <div className="text-[11px] text-zinc-300 text-center bg-black/35 border border-zinc-700/70 rounded-lg px-2.5 py-1.5">
+                                    Sender offline · Red packet ended (non-custodial)
+                                  </div>
                                 )}
 
                                 {myClaim && (

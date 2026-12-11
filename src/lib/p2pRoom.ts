@@ -1111,6 +1111,9 @@ export class FiberP2PRoom {
     if (senderPeerId === 'me') {
       throw new Error('You cannot grab your own red packet')
     }
+    if (!this.peers.has(senderPeerId)) {
+      throw new Error('Red packet sender is offline (non-custodial red packets require sender online to sign)')
+    }
     const claimPromise = new Promise<RedPacketClaim>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingClaimResolvers.delete(packetId)
