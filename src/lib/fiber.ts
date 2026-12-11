@@ -218,20 +218,7 @@ export class FiberClient {
   }
 
   async payInvoice(invoiceAddress: string, amountCkb: number): Promise<FiberPaymentResult> {
-    // Pre-authorize outbound TLC in local non-custodial WASM signer using exact amount + dry_run fee
-    if (this.authorizer) {
-      const dryRun = await this.rpcCall<{
-        payment_hash: string
-        fee?: string
-      }>('send_payment', [{ invoice: invoiceAddress, dry_run: true }])
-      const baseAmount = BigInt(Math.round(amountCkb * 100_000_000))
-      const fee = BigInt(dryRun.fee || '0x0')
-      await this.authorizer.authorizeOutboundPayment(
-        dryRun.payment_hash,
-        baseAmount + fee,
-      )
-    }
-
+    // Send directly (skipping redundant dry_run RPC + build_route) and authorize exact amount + fee from response
     const sent = await this.rpcCall<{
       payment_hash: string
       payment_preimage?: string | null
@@ -239,6 +226,14 @@ export class FiberClient {
       fee: string
       failed_error?: string
     }>('send_payment', [{ invoice: invoiceAddress }])
+
+    if (this.authorizer && sent.payment_hash) {
+      const baseAmount = BigInt(Math.round(amountCkb * 100_000_000))
+      const fee = BigInt(sent.fee || '0x0')
+      await this.authorizer
+        .authorizeOutboundPayment(sent.payment_hash, baseAmount + fee)
+        .catch(() => {})
+    }
 
     // Immediately drain initial AddTlc signing rounds without waiting for timer
     void this.authorizer?.pollChannelSigningOnce().catch(() => {})
