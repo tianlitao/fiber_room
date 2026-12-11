@@ -106,6 +106,8 @@ export class LspSignerManager {
   private outboundPaymentHashes = new Set<string>()
   private closingChannelFeeRates = new Map<string, number>()
   private cachedChannelIds: string[] = []
+  private seenRequestIds = new Set<string>()
+  private pollingInFlight = false
 
   constructor(opts: {
     rpcUrl: string
@@ -393,9 +395,21 @@ export class LspSignerManager {
 
   /**
    * Process one channel signing status via fiber-lsp-sdk WASM and submit signature if needed.
-   * Returns true if a signature was submitted.
+   * Deduplicates by `request_id` so WS + polling never pile up duplicate signing calls.
    */
   async processChannelSigning(channelId: string, statusObj: unknown): Promise<boolean> {
+    const reqId = (statusObj as { request_id?: string } | null)?.request_id
+    if (reqId && this.seenRequestIds.has(reqId)) {
+      return false
+    }
+    if (reqId) {
+      this.seenRequestIds.add(reqId)
+      if (this.seenRequestIds.size > 200) {
+        const first = this.seenRequestIds.values().next().value
+        if (first) this.seenRequestIds.delete(first)
+      }
+    }
+
     const attemptSign = () =>
       this.withWasmLock(async () => {
         if (!this.wasm) await this.ensureInitialized()
@@ -421,8 +435,6 @@ export class LspSignerManager {
             }
             outcomeJson = await this.wasm!.handle_channel_status(channelId, statusJson, now)
           } else if (msg.includes('new TLC is resolved, expired or outside authorized expiry bounds')) {
-            // If an earlier authorization's 1h `expires_at_ms` elapsed while the channel was idle,
-            // retry with an earlier wall-clock timestamp so the stale pending TLC can complete.
             const earlierNow = Math.max(1, now - 3 * 3_600_000)
             outcomeJson = await this.wasm!.handle_channel_status(channelId, statusJson, earlierNow)
           } else if (
@@ -436,7 +448,6 @@ export class LspSignerManager {
             throw err
           }
         }
-        await this.persist()
         return JSON.parse(outcomeJson) as { action: 'idle' | 'submit'; params?: unknown }
       })
 
@@ -447,14 +458,37 @@ export class LspSignerManager {
       const msg = err instanceof Error ? err.message : String(err)
       if (msg.includes('TLC removed without a locally authorized resolution')) {
         await this.syncPaymentResolutions(channelId, statusObj)
-        outcome = await attemptSign()
+        try {
+          outcome = await attemptSign()
+        } catch (retryErr) {
+          if (reqId) this.seenRequestIds.delete(reqId)
+          throw retryErr
+        }
       } else {
+        if (reqId) this.seenRequestIds.delete(reqId)
         throw err
       }
     }
 
     if (outcome.action === 'submit' && outcome.params) {
-      await this.tenantRpc('submit_channel_signature', [outcome.params])
+      // Persist in parallel with network submit so IndexedDB flush never blocks signing RTT
+      const persistPromise = this.persist().catch(() => {})
+      try {
+        await this.tenantRpc('submit_channel_signature', [outcome.params])
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        // Ignore benign races where WS already submitted this exact transition
+        if (
+          msg.includes('signature request id does not match') ||
+          msg.includes('channel is not waiting for a signature')
+        ) {
+          await persistPromise
+          return false
+        }
+        if (reqId) this.seenRequestIds.delete(reqId)
+        throw err
+      }
+      await persistPromise
       this.onSigningLog?.(`Auto-signed channel transition (${channelId.slice(0, 12)}…)`)
       this.onChannelSigned?.()
       return true
@@ -568,37 +602,42 @@ export class LspSignerManager {
     return { closedCount }
   }
 
-  /** Poll all active channels and drain all consecutive pending signatures immediately (no 1.5s gap between rounds). */
+  /** Poll all active channels and drain all consecutive pending signatures immediately (no overlap). */
   async pollChannelSigningOnce(): Promise<void> {
-    if (!this.token) return
-    const channelIds = await this.getActiveChannelIds()
-    let lastErr: Error | null = null
-    for (const cid of channelIds) {
-      try {
-        // Drain up to 6 back-to-back transitions (AddTlc -> Complete -> Revoke -> RemoveTlc) without sleeping
-        for (let step = 0; step < 6; step++) {
-          const signStatus = await this.tenantRpc<{ status: unknown }>(
-            'get_channel_signing_status',
-            [{ channel_id: cid }],
-          )
-          if (!signStatus?.status || JSON.stringify(signStatus.status).includes('NoSignatureRequired')) {
-            break
+    if (!this.token || this.pollingInFlight) return
+    this.pollingInFlight = true
+    try {
+      const channelIds = await this.getActiveChannelIds()
+      let lastErr: Error | null = null
+      for (const cid of channelIds) {
+        try {
+          // Drain up to 6 back-to-back transitions (AddTlc -> Complete -> Revoke -> RemoveTlc) without sleeping
+          for (let step = 0; step < 6; step++) {
+            const signStatus = await this.tenantRpc<{ status: unknown }>(
+              'get_channel_signing_status',
+              [{ channel_id: cid }],
+            )
+            if (!signStatus?.status || JSON.stringify(signStatus.status).includes('NoSignatureRequired')) {
+              break
+            }
+            let submitted = false
+            try {
+              submitted = await this.processChannelSigning(cid, signStatus.status)
+            } catch (err) {
+              const st = signStatus.status as { transition?: string; type?: string }
+              const msg = err instanceof Error ? err.message : String(err)
+              throw new Error(`[${st?.transition || st?.type || 'Sign'}] ${msg}`)
+            }
+            if (!submitted) break
           }
-          let submitted = false
-          try {
-            submitted = await this.processChannelSigning(cid, signStatus.status)
-          } catch (err) {
-            const st = signStatus.status as { transition?: string; type?: string }
-            const msg = err instanceof Error ? err.message : String(err)
-            throw new Error(`[${st?.transition || st?.type || 'Sign'}] ${msg}`)
-          }
-          if (!submitted) break
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err))
         }
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err))
       }
+      if (lastErr) throw lastErr
+    } finally {
+      this.pollingInFlight = false
     }
-    if (lastErr) throw lastErr
   }
 
   /** Proactively authorize fulfillment as soon as payInvoice learns payment_preimage (saves 1 RTT on RemoveTlc). */
@@ -633,7 +672,8 @@ export class LspSignerManager {
         }
       }
       void runPoll()
-      this.signPollTimer = setInterval(runPoll, 600)
+      // When WS is healthy, poll gently (2s); WS pushes arrive in 0ms
+      this.signPollTimer = setInterval(runPoll, 2000)
     }
 
     // 2. Also keep WebSocket subscription open for sub-second latency
