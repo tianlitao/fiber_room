@@ -19,6 +19,7 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Shuffle,
   Smile,
   Sparkles,
   Trash2,
@@ -49,6 +50,13 @@ import {
   type RoomMember,
   type RoomMeta,
 } from './lib/p2pRoom'
+import {
+  AVATAR_PRESETS,
+  generateRandomProfile,
+  getAvatarBg,
+  loadOrCreateProfile,
+  saveProfile,
+} from './lib/profile'
 
 const DEFAULT_CONFIG: FiberConnectionConfig = {
   rpcUrl: 'https://fiber-lsp.nervos.eu.cc',
@@ -207,13 +215,44 @@ export default function App() {
   })
   fiberClient.setAuthorizer(lspSignerRef.current)
 
-  // Lobby form state
+  // Lobby form & persistent user profile (random on first visit, editable anytime)
   const [modeTab, setModeTab] = useState<'create' | 'join'>(
     initialRoomFromUrl ? 'join' : 'create',
   )
-  const [displayName, setDisplayName] = useState(() =>
-    initialRoomFromUrl ? 'Alice' : 'Host',
-  )
+  const initialProfile = useMemo(() => loadOrCreateProfile(), [])
+  const [displayName, setDisplayName] = useState(initialProfile.displayName)
+  const [avatar, setAvatar] = useState(initialProfile.avatar)
+  const [showProfileModal, setShowProfileModal] = useState(false)
+  const [showLobbyAvatarPicker, setShowLobbyAvatarPicker] = useState(false)
+  const [profileDraftName, setProfileDraftName] = useState(initialProfile.displayName)
+  const [profileDraftAvatar, setProfileDraftAvatar] = useState(initialProfile.avatar)
+
+  // Persist profile & broadcast live updates to all connected rooms
+  const applyProfile = (nextName: string, nextAvatar: string) => {
+    const cleanName = nextName.trim() || 'Anon'
+    const cleanAvatar = nextAvatar || '⚡'
+    setDisplayName(cleanName)
+    setAvatar(cleanAvatar)
+    saveProfile({ displayName: cleanName, avatar: cleanAvatar })
+    roomsRef.current.forEach((room) => room.updateProfile(cleanName, cleanAvatar))
+    setRoomStates((prev) => {
+      const next = { ...prev }
+      for (const id of Object.keys(next)) {
+        next[id] = { ...next[id], displayName: cleanName }
+      }
+      return next
+    })
+  }
+
+  const handleRandomizeProfile = (inModal = false) => {
+    const fresh = generateRandomProfile()
+    if (inModal) {
+      setProfileDraftName(fresh.displayName)
+      setProfileDraftAvatar(fresh.avatar)
+    } else {
+      applyProfile(fresh.displayName, fresh.avatar)
+    }
+  }
   const [roomTitle, setRoomTitle] = useState('CKB Alpha Signals #1')
   const [roomDesc, setRoomDesc] = useState(
     'Zero-server encrypted alpha group. Pay once via Fiber Network, zero platform fee.',
@@ -640,6 +679,7 @@ export default function App() {
       roomId: cleanId,
       isHost: asHost,
       displayName: effectiveName,
+      avatar,
       canReceive: hasRecvCapacity,
       fiber: fiberClient,
       callbacks: {
@@ -1052,6 +1092,24 @@ export default function App() {
             </button>
           )}
           <button
+            onClick={() => {
+              setProfileDraftName(displayName)
+              setProfileDraftAvatar(avatar)
+              setShowProfileModal(true)
+            }}
+            title={`Edit profile (${displayName})`}
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer shrink-0"
+          >
+            <span
+              className={`w-6 h-6 rounded-full bg-gradient-to-br border flex items-center justify-center text-sm leading-none shrink-0 ${getAvatarBg(avatar)}`}
+            >
+              {avatar}
+            </span>
+            <span className="hidden md:inline max-w-[96px] truncate text-zinc-200 font-medium">
+              {displayName}
+            </span>
+          </button>
+          <button
             onClick={() => setShowSettings(true)}
             className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -1335,15 +1393,61 @@ export default function App() {
 
               <div className="space-y-4">
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1.5">
-                    Your Display Name
-                  </label>
-                  <input
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. Satoshi"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
-                  />
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs text-zinc-400">
+                      Your Identity (Avatar &amp; Display Name)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => handleRandomizeProfile(false)}
+                      className="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                      title="Generate random name & avatar"
+                    >
+                      <Shuffle className="w-3 h-3" />
+                      Random
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowLobbyAvatarPicker((v) => !v)}
+                      title="Click to change avatar"
+                      className={`w-11 h-11 rounded-xl bg-gradient-to-br border flex items-center justify-center text-xl shrink-0 transition hover:scale-105 cursor-pointer ${getAvatarBg(avatar)}`}
+                    >
+                      {avatar}
+                    </button>
+                    <input
+                      value={displayName}
+                      onChange={(e) => {
+                        setDisplayName(e.target.value)
+                        saveProfile({ displayName: e.target.value, avatar })
+                      }}
+                      onBlur={() => applyProfile(displayName, avatar)}
+                      placeholder="e.g. NeonFox42"
+                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  {showLobbyAvatarPicker && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 grid grid-cols-8 gap-1.5">
+                      {AVATAR_PRESETS.map((preset) => (
+                        <button
+                          key={preset.emoji}
+                          type="button"
+                          onClick={() => {
+                            applyProfile(displayName, preset.emoji)
+                            setShowLobbyAvatarPicker(false)
+                          }}
+                          className={`h-9 rounded-lg bg-gradient-to-br border flex items-center justify-center text-lg transition cursor-pointer ${preset.bg} ${
+                            avatar === preset.emoji
+                              ? 'ring-2 ring-emerald-400 scale-105'
+                              : 'opacity-80 hover:opacity-100'
+                          }`}
+                        >
+                          {preset.emoji}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {modeTab === 'create' ? (
@@ -1621,9 +1725,16 @@ export default function App() {
 
                   {roomMeta && (
                     <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-4 space-y-2 text-left text-xs">
-                      <div className="flex justify-between">
+                      <div className="flex justify-between items-center">
                         <span className="text-zinc-500">Host</span>
-                        <span className="font-medium text-zinc-200">{roomMeta.hostName}</span>
+                        <span className="font-medium text-zinc-200 inline-flex items-center gap-1.5">
+                          <span
+                            className={`w-5 h-5 rounded-full bg-gradient-to-br border inline-flex items-center justify-center text-xs ${getAvatarBg(roomMeta.hostAvatar)}`}
+                          >
+                            {roomMeta.hostAvatar || '⚡'}
+                          </span>
+                          {roomMeta.hostName}
+                        </span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-zinc-500">Entry Ticket</span>
@@ -1694,12 +1805,18 @@ export default function App() {
                   )}
                   {messages.map((m) => {
                     const mine = m.senderPeerId === 'me'
+                    const msgAvatar = mine ? avatar : m.senderAvatar || '⚡'
                     return (
                       <div
                         key={m.id}
                         className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
                       >
-                        <div className="flex items-center gap-2 mb-1 px-1">
+                        <div className={`flex items-center gap-1.5 mb-1 px-1 ${mine ? 'flex-row-reverse' : ''}`}>
+                          <span
+                            className={`w-5 h-5 rounded-full bg-gradient-to-br border inline-flex items-center justify-center text-[11px] leading-none shrink-0 ${getAvatarBg(msgAvatar)}`}
+                          >
+                            {msgAvatar}
+                          </span>
                           <span className="text-[11px] font-medium text-zinc-400">
                             {m.senderName}
                           </span>
@@ -1947,7 +2064,7 @@ export default function App() {
                             >
                               {receivableMembers.map((mem) => (
                                 <option key={mem.peerId} value={mem.peerId}>
-                                  @{mem.displayName} {mem.isHost ? '(Host)' : ''}
+                                  {mem.avatar ? `${mem.avatar} ` : ''}@{mem.displayName} {mem.isHost ? '(Host)' : ''}
                                 </option>
                               ))}
                             </select>
@@ -2187,6 +2304,91 @@ export default function App() {
         </main>
       )}
       </div>
+
+      {/* Edit Profile Modal */}
+      {showProfileModal && (
+        <div
+          onClick={() => setShowProfileModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-sm flex items-center gap-2">
+                <span
+                  className={`w-6 h-6 rounded-full bg-gradient-to-br border inline-flex items-center justify-center text-sm ${getAvatarBg(profileDraftAvatar)}`}
+                >
+                  {profileDraftAvatar}
+                </span>
+                Edit Profile
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowProfileModal(false)}
+                className="text-xs text-zinc-400 hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs text-zinc-400">Display Name</label>
+                  <button
+                    type="button"
+                    onClick={() => handleRandomizeProfile(true)}
+                    className="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  >
+                    <Shuffle className="w-3 h-3" />
+                    Randomize
+                  </button>
+                </div>
+                <input
+                  value={profileDraftName}
+                  onChange={(e) => setProfileDraftName(e.target.value)}
+                  maxLength={24}
+                  placeholder="Enter display name…"
+                  className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-sm focus:outline-none focus:border-emerald-500/60"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1.5">Choose Avatar</label>
+                <div className="grid grid-cols-8 gap-1.5">
+                  {AVATAR_PRESETS.map((preset) => (
+                    <button
+                      key={preset.emoji}
+                      type="button"
+                      onClick={() => setProfileDraftAvatar(preset.emoji)}
+                      className={`h-9 rounded-lg bg-gradient-to-br border flex items-center justify-center text-lg transition cursor-pointer ${preset.bg} ${
+                        profileDraftAvatar === preset.emoji
+                          ? 'ring-2 ring-emerald-400 scale-105'
+                          : 'opacity-80 hover:opacity-100'
+                      }`}
+                    >
+                      {preset.emoji}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                applyProfile(profileDraftName, profileDraftAvatar)
+                setShowProfileModal(false)
+              }}
+              className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer transition"
+            >
+              Save Profile
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Fiber LSP Settings Modal */}
       {showSettings && (

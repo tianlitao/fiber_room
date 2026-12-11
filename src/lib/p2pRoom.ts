@@ -28,6 +28,7 @@ export interface RoomMeta {
   description: string
   ticketPriceCkb: number
   hostName: string
+  hostAvatar?: string
   hostPeerId: string
   hostPublicKeyJwk: JsonWebKey
   createdAt: number
@@ -36,6 +37,7 @@ export interface RoomMeta {
 export interface RoomMember {
   peerId: string
   displayName: string
+  avatar?: string
   isHost: boolean
   canReceive: boolean
 }
@@ -69,6 +71,7 @@ export interface DecryptedChatMessage {
   id: string
   senderPeerId: string
   senderName: string
+  senderAvatar?: string
   text: string
   sentAt: number
   kind?: 'text' | 'transfer' | 'redpacket'
@@ -91,6 +94,7 @@ export interface AuditLogEntry {
 interface WireEncryptedMsg {
   id: string
   senderName: string
+  senderAvatar?: string
   sentAt: number
   payload: EncryptedPayload
   isHighlight?: boolean
@@ -138,6 +142,7 @@ interface WireTipReceipt {
 
 interface WireHello {
   displayName: string
+  avatar?: string
   isHost: boolean
   canReceive: boolean
 }
@@ -227,7 +232,8 @@ const DEFAULT_RELAY_URL = 'wss://fiber-lsp.nervos.eu.cc/relay'
 export class FiberP2PRoom {
   readonly roomId: string
   readonly isHost: boolean
-  readonly displayName: string
+  displayName: string
+  avatar: string
 
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -268,6 +274,7 @@ export class FiberP2PRoom {
     roomId: string
     isHost: boolean
     displayName: string
+    avatar?: string
     canReceive?: boolean
     fiber: FiberClient
     callbacks: RoomCallbacks
@@ -275,9 +282,34 @@ export class FiberP2PRoom {
     this.roomId = opts.roomId
     this.isHost = opts.isHost
     this.displayName = opts.displayName
+    this.avatar = opts.avatar || '⚡'
     this.canReceive = !!opts.canReceive
     this.fiber = opts.fiber
     this.callbacks = opts.callbacks
+  }
+
+  /** Update user's display name & avatar and broadcast presence to all peers. */
+  updateProfile(displayName: string, avatar: string) {
+    const cleanName = displayName.trim() || this.displayName
+    const cleanAvatar = avatar || this.avatar
+    if (this.displayName === cleanName && this.avatar === cleanAvatar) return
+    this.displayName = cleanName
+    this.avatar = cleanAvatar
+    this.emit('hello', {
+      displayName: this.displayName,
+      avatar: this.avatar,
+      isHost: this.isHost,
+      canReceive: this.canReceive,
+    } satisfies WireHello)
+    if (this.isHost && this.roomMeta) {
+      this.roomMeta = {
+        ...this.roomMeta,
+        hostName: this.displayName,
+        hostAvatar: this.avatar,
+      }
+      this.callbacks.onRoomMeta(this.roomMeta)
+      this.emit('meta', this.roomMeta)
+    }
   }
 
   /** Broadcast updated receive readiness (when user opens/closes their Fiber channel). */
@@ -286,6 +318,7 @@ export class FiberP2PRoom {
     this.canReceive = canReceive
     this.emit('hello', {
       displayName: this.displayName,
+      avatar: this.avatar,
       isHost: this.isHost,
       canReceive: this.canReceive,
     } satisfies WireHello)
@@ -331,6 +364,7 @@ export class FiberP2PRoom {
           this.callbacks.onPeersChange(Array.from(this.peers))
           this.emit('hello', {
             displayName: this.displayName,
+            avatar: this.avatar,
             isHost: this.isHost,
             canReceive: this.canReceive,
           } satisfies WireHello)
@@ -349,6 +383,7 @@ export class FiberP2PRoom {
             'hello',
             {
               displayName: this.displayName,
+              avatar: this.avatar,
               isHost: this.isHost,
               canReceive: this.canReceive,
             } satisfies WireHello,
@@ -410,6 +445,7 @@ export class FiberP2PRoom {
         description: hostOptions.description,
         ticketPriceCkb: hostOptions.ticketPriceCkb,
         hostName: this.displayName,
+        hostAvatar: this.avatar,
         hostPeerId: 'host',
         hostPublicKeyJwk: this.myKeyPair.publicKeyJwk,
         createdAt: Date.now(),
@@ -604,6 +640,7 @@ export class FiberP2PRoom {
       this.members.set(peerId, {
         peerId,
         displayName: hello.displayName || peerId.slice(0, 6),
+        avatar: hello.avatar || '⚡',
         isHost: !!hello.isHost,
         canReceive: !!hello.canReceive,
       })
@@ -856,6 +893,7 @@ export class FiberP2PRoom {
     const wire: WireEncryptedMsg = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       sentAt: Date.now(),
       payload,
       isHighlight: opts?.isHighlight,
@@ -870,6 +908,7 @@ export class FiberP2PRoom {
       id: wire.id,
       senderPeerId: 'me',
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       text,
       sentAt: wire.sentAt,
       isHighlight: wire.isHighlight,
@@ -978,6 +1017,7 @@ export class FiberP2PRoom {
     const wire: WireEncryptedMsg = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       sentAt: Date.now(),
       payload,
     }
@@ -989,6 +1029,7 @@ export class FiberP2PRoom {
       id: wire.id,
       senderPeerId: 'me',
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       text: displayText,
       sentAt: wire.sentAt,
       kind: 'transfer',
@@ -1036,6 +1077,7 @@ export class FiberP2PRoom {
     const wire: WireEncryptedMsg = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       sentAt: Date.now(),
       payload,
     }
@@ -1047,6 +1089,7 @@ export class FiberP2PRoom {
       id: wire.id,
       senderPeerId: 'me',
       senderName: this.displayName,
+      senderAvatar: this.avatar,
       text: displayText,
       sentAt: wire.sentAt,
       kind: 'redpacket',
@@ -1123,6 +1166,7 @@ export class FiberP2PRoom {
         id: wire.id,
         senderPeerId: peerId,
         senderName: wire.senderName,
+        senderAvatar: wire.senderAvatar || this.members.get(peerId)?.avatar || '⚡',
         text,
         sentAt: wire.sentAt,
         kind,
