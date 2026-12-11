@@ -57,6 +57,11 @@ import {
   loadOrCreateProfile,
   saveProfile,
 } from './lib/profile'
+import {
+  clearRoomMessages,
+  loadRoomMessages,
+  saveRoomMessages,
+} from './lib/roomHistory'
 
 const DEFAULT_CONFIG: FiberConnectionConfig = {
   rpcUrl: 'https://fiber-lsp.nervos.eu.cc',
@@ -556,6 +561,7 @@ export default function App() {
   }
 
   const destroyHostedRoomLocal = (roomIdToRemove: string) => {
+    clearRoomMessages(roomIdToRemove)
     setHostedRooms((prev) => {
       const next = prev.filter((r) => r.roomId !== roomIdToRemove)
       localStorage.setItem(HOSTED_ROOMS_KEY, JSON.stringify(next))
@@ -592,6 +598,7 @@ export default function App() {
   }
 
   const destroyGuestKeyLocal = (roomIdToRemove: string) => {
+    clearRoomMessages(roomIdToRemove)
     setGuestKeys((prev) => {
       const next = { ...prev }
       delete next[roomIdToRemove]
@@ -653,6 +660,9 @@ export default function App() {
     const effectivePrice =
       resumeHosted?.ticketPriceCkb ?? Math.max(0.01, parseFloat(ticketPriceCkb) || 1)
     const effectiveName = resumeHosted?.hostName || displayName.trim() || (asHost ? 'Host' : 'Guest')
+    const cachedGuestKey = !asHost ? guestKeys[cleanId]?.roomKeyBase64 : undefined
+    const restoredMessages = asHost || cachedGuestKey ? loadRoomMessages(cleanId) : []
+    const lastRestored = restoredMessages[restoredMessages.length - 1]
 
     const initialSession: RoomSessionState = {
       roomId: cleanId,
@@ -662,14 +672,18 @@ export default function App() {
       unlocked: false,
       peers: [],
       members: [],
-      messages: [],
+      messages: restoredMessages,
       auditLogs: [],
       ticketInvoice: null,
       requestingTicket: false,
       payingTicket: false,
       unreadCount: 0,
-      lastMessagePreview: asHost ? 'Room live · waiting for guests' : 'Connecting…',
-      lastActivityAt: Date.now(),
+      lastMessagePreview: lastRestored
+        ? `${lastRestored.senderName}: ${lastRestored.text}`
+        : asHost
+          ? 'Room live · waiting for guests'
+          : 'Connecting…',
+      lastActivityAt: lastRestored?.sentAt || Date.now(),
     }
 
     setRoomStates((prev) => ({ ...prev, [cleanId]: initialSession }))
@@ -731,18 +745,19 @@ export default function App() {
           updateRoomState(cleanId, (cur) => {
             if (cur.messages.some((m) => m.id === msg.id)) return cur
             const isBackground = selectedRoomIdRef.current !== cleanId
+            const nextMessages = [...cur.messages, msg]
+            saveRoomMessages(cleanId, nextMessages)
             return {
               ...cur,
-              messages: [...cur.messages, msg],
+              messages: nextMessages,
               unreadCount: isBackground ? cur.unreadCount + 1 : 0,
               lastMessagePreview: `${msg.senderName}: ${msg.text}`,
               lastActivityAt: msg.sentAt || Date.now(),
             }
           }),
         onTipReceived: (receipt) =>
-          updateRoomState(cleanId, (cur) => ({
-            ...cur,
-            messages: cur.messages.map((m) =>
+          updateRoomState(cleanId, (cur) => {
+            const nextMessages = cur.messages.map((m) =>
               m.id === receipt.msgId
                 ? {
                     ...m,
@@ -750,14 +765,18 @@ export default function App() {
                     tipCount: m.tipCount + 1,
                   }
                 : m,
-            ),
-          })),
+            )
+            saveRoomMessages(cleanId, nextMessages)
+            return {
+              ...cur,
+              messages: nextMessages,
+            }
+          }),
         onRedPacketClaimed: (packetId, claim) => {
           setErrorBanner(null)
           fiberClient.getStatus().then(setNodeStatus)
-          updateRoomState(cleanId, (cur) => ({
-            ...cur,
-            messages: cur.messages.map((m) => {
+          updateRoomState(cleanId, (cur) => {
+            const nextMessages = cur.messages.map((m) => {
               if (m.kind !== 'redpacket' || m.redPacket?.packetId !== packetId) return m
               if (m.redPacket.claims.some((c) => c.paymentHash === claim.paymentHash)) return m
               return {
@@ -767,8 +786,13 @@ export default function App() {
                   claims: [...m.redPacket.claims, claim],
                 },
               }
-            }),
-          }))
+            })
+            saveRoomMessages(cleanId, nextMessages)
+            return {
+              ...cur,
+              messages: nextMessages,
+            }
+          })
         },
         onAudit: (entry) =>
           updateRoomState(cleanId, (cur) => ({
@@ -780,7 +804,6 @@ export default function App() {
     })
 
     roomsRef.current.set(cleanId, p2p)
-    const cachedGuestKey = !asHost ? guestKeys[cleanId]?.roomKeyBase64 : undefined
     await p2p.init(
       asHost
         ? {
