@@ -108,6 +108,7 @@ export class LspSignerManager {
   private cachedChannelIds: string[] = []
   private seenRequestIds = new Set<string>()
   private pollingInFlight = false
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(opts: {
     rpcUrl: string
@@ -157,6 +158,15 @@ export class LspSignerManager {
       [KEY_INBOUND_PREIMAGES]: JSON.stringify(Object.fromEntries(this.inboundPreimages)),
       ...(this.token ? { [KEY_TOKEN]: this.token } : {}),
     })
+  }
+
+  /** Debounced non-blocking persist so off-chain signing rounds never stall on IndexedDB fsync. */
+  private schedulePersist(): void {
+    if (this.persistTimer) clearTimeout(this.persistTimer)
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      void this.withWasmLock(() => this.persist()).catch(() => {})
+    }, 600)
   }
 
   async ensureInitialized(): Promise<{
@@ -389,8 +399,8 @@ export class LspSignerManager {
       for (const hash of inboundToPrune) {
         this.inboundPreimages.delete(hash)
       }
-      await this.persist()
     })
+    this.schedulePersist()
   }
 
   /**
@@ -471,8 +481,7 @@ export class LspSignerManager {
     }
 
     if (outcome.action === 'submit' && outcome.params) {
-      // Persist in parallel with network submit so IndexedDB flush never blocks signing RTT
-      const persistPromise = this.persist().catch(() => {})
+      this.schedulePersist()
       try {
         await this.tenantRpc('submit_channel_signature', [outcome.params])
       } catch (err) {
@@ -482,13 +491,11 @@ export class LspSignerManager {
           msg.includes('signature request id does not match') ||
           msg.includes('channel is not waiting for a signature')
         ) {
-          await persistPromise
           return false
         }
         if (reqId) this.seenRequestIds.delete(reqId)
         throw err
       }
-      await persistPromise
       this.onSigningLog?.(`Auto-signed channel transition (${channelId.slice(0, 12)}…)`)
       this.onChannelSigned?.()
       return true
@@ -519,8 +526,8 @@ export class LspSignerManager {
           .authorize_outbound(cid, paymentHash, amountShannons.toString(), now)
           .catch(() => {})
       }
-      await this.persist()
     })
+    this.schedulePersist()
   }
 
   /** Authorize an inbound invoice + store its preimage locally for RemoveTlc fulfillment. */
@@ -539,8 +546,8 @@ export class LspSignerManager {
           .authorize_inbound(cid, paymentHash, preimage, amountShannons.toString(), now)
           .catch(() => {})
       }
-      await this.persist()
     })
+    this.schedulePersist()
   }
 
   /**
@@ -651,8 +658,8 @@ export class LspSignerManager {
           .catch(() => {})
       }
       this.outboundPaymentHashes.delete(paymentHash.toLowerCase())
-      await this.persist()
     })
+    this.schedulePersist()
   }
 
   /** Start both WS subscription AND 1.5s polling fallback for `channel_signing` so off-chain payments never stall. */
