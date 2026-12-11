@@ -568,34 +568,52 @@ export class LspSignerManager {
     return { closedCount }
   }
 
-  /** Poll all active channels once and submit any pending channel signatures immediately. */
+  /** Poll all active channels and drain all consecutive pending signatures immediately (no 1.5s gap between rounds). */
   async pollChannelSigningOnce(): Promise<void> {
     if (!this.token) return
-    const res = await this.tenantRpc<{
-      channels: Array<{ channel_id: string }>
-    }>('list_channels', [{ include_closed: false }])
+    const channelIds = await this.getActiveChannelIds()
     let lastErr: Error | null = null
-    for (const ch of res.channels || []) {
-      if (!ch.channel_id) continue
+    for (const cid of channelIds) {
       try {
-        const signStatus = await this.tenantRpc<{ status: unknown }>(
-          'get_channel_signing_status',
-          [{ channel_id: ch.channel_id }],
-        )
-        if (signStatus?.status && !JSON.stringify(signStatus.status).includes('NoSignatureRequired')) {
+        // Drain up to 6 back-to-back transitions (AddTlc -> Complete -> Revoke -> RemoveTlc) without sleeping
+        for (let step = 0; step < 6; step++) {
+          const signStatus = await this.tenantRpc<{ status: unknown }>(
+            'get_channel_signing_status',
+            [{ channel_id: cid }],
+          )
+          if (!signStatus?.status || JSON.stringify(signStatus.status).includes('NoSignatureRequired')) {
+            break
+          }
+          let submitted = false
           try {
-            await this.processChannelSigning(ch.channel_id, signStatus.status)
+            submitted = await this.processChannelSigning(cid, signStatus.status)
           } catch (err) {
             const st = signStatus.status as { transition?: string; type?: string }
             const msg = err instanceof Error ? err.message : String(err)
             throw new Error(`[${st?.transition || st?.type || 'Sign'}] ${msg}`)
           }
+          if (!submitted) break
         }
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err))
       }
     }
     if (lastErr) throw lastErr
+  }
+
+  /** Proactively authorize fulfillment as soon as payInvoice learns payment_preimage (saves 1 RTT on RemoveTlc). */
+  async authorizeOutboundFulfillment(paymentHash: string, preimage: string): Promise<void> {
+    await this.ensureInitialized()
+    const channelIds = await this.getActiveChannelIds()
+    await this.withWasmLock(async () => {
+      for (const cid of channelIds) {
+        await this.wasm!
+          .authorize_fulfillment(cid, paymentHash, preimage)
+          .catch(() => {})
+      }
+      this.outboundPaymentHashes.delete(paymentHash.toLowerCase())
+      await this.persist()
+    })
   }
 
   /** Start both WS subscription AND 1.5s polling fallback for `channel_signing` so off-chain payments never stall. */
@@ -615,7 +633,7 @@ export class LspSignerManager {
         }
       }
       void runPoll()
-      this.signPollTimer = setInterval(runPoll, 1500)
+      this.signPollTimer = setInterval(runPoll, 600)
     }
 
     // 2. Also keep WebSocket subscription open for sub-second latency

@@ -841,7 +841,7 @@ export class FiberP2PRoom {
           // Ignore transient RPC poll error
         }
       }
-    }, 1500)
+    }, 400)
   }
 
   /** Encrypt and broadcast a chat message to the room. */

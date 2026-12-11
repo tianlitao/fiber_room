@@ -58,6 +58,7 @@ export function formatCkb(shannons: string | bigint): string {
 export interface PaymentAuthorizer {
   authorizeOutboundPayment(paymentHash: string, amountShannons: bigint): Promise<void>
   authorizeInboundInvoice(paymentHash: string, preimage: string, amountShannons: bigint): Promise<void>
+  authorizeOutboundFulfillment?(paymentHash: string, preimage: string): Promise<void>
   pollChannelSigningOnce(): Promise<void>
 }
 
@@ -233,28 +234,44 @@ export class FiberClient {
 
     const sent = await this.rpcCall<{
       payment_hash: string
+      payment_preimage?: string | null
       status: FiberPaymentResult['status']
       fee: string
       failed_error?: string
     }>('send_payment', [{ invoice: invoiceAddress }])
 
+    // Immediately drain initial AddTlc signing rounds without waiting for timer
+    void this.authorizer?.pollChannelSigningOnce().catch(() => {})
+
     let current = sent
+    let preimageAuthorized = false
     const deadline = Date.now() + 30_000
     while (
       (current.status === 'Created' || current.status === 'Inflight') &&
       Date.now() < deadline
     ) {
-      await new Promise((r) => setTimeout(r, 200))
+      await new Promise((r) => setTimeout(r, 150))
       current = await this.rpcCall<typeof sent>('get_payment', [
         { payment_hash: sent.payment_hash },
       ])
+      if (current.payment_preimage && !preimageAuthorized) {
+        preimageAuthorized = true
+        await this.authorizer
+          ?.authorizeOutboundFulfillment?.(sent.payment_hash, current.payment_preimage)
+          .catch(() => {})
+      }
       if (current.status === 'Created' || current.status === 'Inflight') {
         await this.authorizer?.pollChannelSigningOnce().catch(() => {})
       }
     }
 
+    if (current.payment_preimage && !preimageAuthorized) {
+      await this.authorizer
+        ?.authorizeOutboundFulfillment?.(sent.payment_hash, current.payment_preimage)
+        .catch(() => {})
+    }
     if (current.status === 'Success') {
-      // Let WS channel_signing finish RemoveTlc asynchronously without blocking UI
+      // Let WS / drain loop finish RemoveTlc asynchronously without blocking UI
       void this.authorizer?.pollChannelSigningOnce().catch(() => {})
     }
 
