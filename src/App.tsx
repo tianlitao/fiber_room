@@ -6,6 +6,7 @@ import {
   ArrowRightLeft,
   Check,
   Copy,
+  Download,
   ExternalLink,
   Gift,
   KeyRound,
@@ -234,6 +235,36 @@ export default function App() {
   // Chat composer, emoji picker, @transfer & red packet popovers
   const [draft, setDraft] = useState('')
   const [showMobileRooms, setShowMobileRooms] = useState(false)
+  const [installPrompt, setInstallPrompt] = useState<{
+    prompt: () => Promise<void>
+    userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+  } | null>(null)
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault()
+      setInstallPrompt(
+        e as unknown as {
+          prompt: () => Promise<void>
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+        },
+      )
+    }
+    const onInstalled = () => setInstallPrompt(null)
+    window.addEventListener('beforeinstallprompt', onBeforeInstall)
+    window.addEventListener('appinstalled', onInstalled)
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall)
+      window.removeEventListener('appinstalled', onInstalled)
+    }
+  }, [])
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return
+    await installPrompt.prompt()
+    const choice = await installPrompt.userChoice.catch(() => ({ outcome: 'dismissed' as const }))
+    if (choice.outcome === 'accepted') setInstallPrompt(null)
+  }
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showTransferPopover, setShowTransferPopover] = useState(false)
   const [transferTargetPeerId, setTransferTargetPeerId] = useState('')
@@ -1010,9 +1041,19 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {installPrompt && (
+            <button
+              onClick={handleInstallPwa}
+              title="Install fiberRoom App"
+              className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] sm:text-xs border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Install</span>
+            </button>
+          )}
           <button
             onClick={() => setShowSettings(true)}
-            className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <span
               className={`w-2 h-2 rounded-full shrink-0 ${
@@ -1020,7 +1061,7 @@ export default function App() {
               }`}
             />
             <Wallet className="w-3.5 h-3.5 text-zinc-400 hidden sm:block shrink-0" />
-            <span className="font-mono">
+            <span className="font-mono max-w-[132px] sm:max-w-none truncate">
               {nodeStatus.online
                 ? `${formatCkb(nodeStatus.localBalanceShannons)} (${nodeStatus.channelCount} ch)`
                 : 'Connect LSP'}
@@ -1032,7 +1073,7 @@ export default function App() {
             <button
               onClick={handleLeave}
               title="Leave current room"
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/60 hover:text-red-300 transition cursor-pointer whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/60 hover:text-red-300 transition cursor-pointer whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Leave</span>
@@ -1042,11 +1083,11 @@ export default function App() {
       </header>
 
       {errorBanner && (
-        <div className="bg-red-950/60 border-b border-red-800/60 px-6 py-2 text-xs text-red-200 flex items-center justify-between">
-          <span>{errorBanner}</span>
+        <div className="bg-red-950/60 border-b border-red-800/60 px-3.5 sm:px-6 py-2 text-xs text-red-200 flex items-center justify-between gap-3">
+          <span className="min-w-0 break-words">{errorBanner}</span>
           <button
             onClick={() => setErrorBanner(null)}
-            className="text-red-400 hover:text-red-200 ml-4 cursor-pointer"
+            className="text-red-400 hover:text-red-200 shrink-0 cursor-pointer font-medium"
           >
             Dismiss
           </button>
@@ -1123,9 +1164,9 @@ export default function App() {
                             leaveRoom(r.roomId)
                           }}
                           title="Leave this room"
-                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-300 transition cursor-pointer"
+                          className="opacity-80 md:opacity-0 md:group-hover:opacity-100 p-1 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-300 transition cursor-pointer"
                         >
-                          <X className="w-3 h-3" />
+                          <X className="w-3.5 h-3.5 md:w-3 md:h-3" />
                         </button>
                       </div>
                     </div>
@@ -1224,15 +1265,15 @@ export default function App() {
         )}
 
       {!activeRoomId ? (
-        <main className="flex-1 flex items-center justify-center p-4 md:p-8 overflow-y-auto">
-          <div className="w-full max-w-4xl grid md:grid-cols-5 gap-6 items-start">
+        <main className="flex-1 flex items-center justify-center p-3.5 sm:p-6 md:p-8 overflow-y-auto">
+          <div className="w-full max-w-4xl grid md:grid-cols-5 gap-5 sm:gap-6 items-start">
             {/* Left Value Prop */}
-            <div className="md:col-span-2 space-y-5 pt-2">
+            <div className="md:col-span-2 space-y-4 sm:space-y-5 pt-1 sm:pt-2">
               <div className="inline-flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-full">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 Cryptographically Enforced Paywall
               </div>
-              <h1 className="text-3xl font-bold tracking-tight leading-tight">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight leading-tight">
                 Private rooms unlocked by{' '}
                 <span className="text-emerald-400">Fiber Network</span>.
               </h1>
@@ -1268,7 +1309,7 @@ export default function App() {
             </div>
 
             {/* Right Card: Create or Join */}
-            <div className="md:col-span-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 shadow-2xl">
+            <div className="md:col-span-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 sm:p-6 shadow-2xl">
               <div className="grid grid-cols-2 p-1 rounded-xl bg-zinc-950 border border-zinc-800 mb-5">
                 <button
                   onClick={() => setModeTab('create')}
@@ -1514,46 +1555,46 @@ export default function App() {
           {/* Chat Column */}
           <section className="flex-1 flex flex-col min-w-0 border-r border-zinc-800/80 h-[calc(100dvh-3.5rem)]">
             {/* Room Header */}
-            <div className="px-5 py-3.5 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 bg-zinc-900/30">
-              <div>
-                <div className="flex items-center gap-2">
+            <div className="px-3.5 py-2.5 sm:px-5 sm:py-3.5 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 sm:gap-3 bg-zinc-900/30">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                   {unlocked ? (
-                    <Unlock className="w-4 h-4 text-emerald-400" />
+                    <Unlock className="w-4 h-4 text-emerald-400 shrink-0" />
                   ) : (
-                    <Lock className="w-4 h-4 text-amber-400" />
+                    <Lock className="w-4 h-4 text-amber-400 shrink-0" />
                   )}
-                  <h2 className="font-semibold text-sm">
+                  <h2 className="font-semibold text-sm truncate">
                     {roomMeta?.title || `Room #${activeRoomId}`}
                   </h2>
                   {isHost && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                       HOST
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-zinc-500 mt-0.5">
+                <p className="text-[11px] sm:text-xs text-zinc-500 mt-0.5 line-clamp-1 sm:line-clamp-2">
                   {roomMeta?.description || 'Connecting via zero-knowledge encrypted relay…'}
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400">
-                  <Users className="w-3.5 h-3.5 text-emerald-400" />
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] sm:text-xs text-zinc-400 whitespace-nowrap">
+                  <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>{peers.length + 1} online</span>
                 </div>
                 <button
                   onClick={copyShareLink}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs transition cursor-pointer"
+                  className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] sm:text-xs transition cursor-pointer whitespace-nowrap"
                 >
                   {copiedLink ? (
                     <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-emerald-400">Copied Link</span>
+                      <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-400">Copied</span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-3.5 h-3.5 text-zinc-400" />
-                      <span>Invite Link</span>
+                      <Copy className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      <span>Invite</span>
                     </>
                   )}
                 </button>
@@ -1562,8 +1603,8 @@ export default function App() {
 
             {/* Locked Paywall Gate OR Unlocked Chat Stream */}
             {!unlocked ? (
-              <div className="flex-1 flex items-center justify-center p-6">
-                <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-center space-y-5">
+              <div className="flex-1 overflow-y-auto flex flex-col items-center p-3.5 sm:p-6">
+                <div className="my-auto max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 sm:p-6 text-center space-y-4 sm:space-y-5">
                   <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
                     <Lock className="w-6 h-6" />
                   </div>
@@ -1643,7 +1684,7 @@ export default function App() {
             ) : (
               <>
                 {/* Messages */}
-                <div className="flex-1 overflow-y-auto p-5 space-y-3">
+                <div className="flex-1 overflow-y-auto px-3 py-3.5 sm:p-5 space-y-3">
                   {messages.length === 0 && (
                     <div className="h-full flex flex-col items-center justify-center text-center text-zinc-500 text-xs space-y-2 py-12">
                       <ShieldCheck className="w-8 h-8 text-emerald-500/50" />
@@ -1668,7 +1709,7 @@ export default function App() {
                         </div>
 
                         {m.kind === 'transfer' && m.transfer ? (
-                          <div className="max-w-[85%] w-72 rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/20 via-emerald-950/60 to-zinc-900 p-3.5 shadow-lg space-y-2">
+                          <div className="max-w-[88%] w-full sm:w-72 rounded-2xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/20 via-emerald-950/60 to-zinc-900 p-3.5 shadow-lg space-y-2">
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
                                 <Zap className="w-3.5 h-3.5 text-amber-300" />
@@ -1701,7 +1742,7 @@ export default function App() {
                             )
                             const isMyPacket = rp.senderPeerId === 'me'
                             return (
-                              <div className="max-w-[85%] w-76 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-red-600/85 via-red-700/85 to-amber-700/75 p-4 shadow-xl space-y-3 text-white">
+                              <div className="max-w-[88%] w-full sm:w-76 rounded-2xl border border-amber-400/40 bg-gradient-to-br from-red-600/85 via-red-700/85 to-amber-700/75 p-3.5 sm:p-4 shadow-xl space-y-3 text-white">
                                 <div className="flex items-start justify-between gap-2">
                                   <div className="flex items-center gap-2.5 min-w-0">
                                     <div className="w-10 h-10 rounded-xl bg-amber-400/25 border border-amber-300/50 flex items-center justify-center text-xl shrink-0">
@@ -1769,7 +1810,7 @@ export default function App() {
                           })()
                         ) : (
                           <div
-                            className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                            className={`max-w-[88%] sm:max-w-[80%] rounded-2xl px-3.5 py-2 sm:px-4 sm:py-2.5 text-sm leading-relaxed ${
                               mine
                                 ? 'bg-emerald-500/20 border border-emerald-500/30 text-zinc-100 rounded-tr-sm'
                                 : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-tl-sm'
@@ -2028,7 +2069,7 @@ export default function App() {
 
                   <form
                     onSubmit={handleSend}
-                    className="p-2.5 sm:p-4 flex items-center gap-1.5 sm:gap-2"
+                    className="px-2.5 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:p-4 flex items-center gap-1.5 sm:gap-2"
                   >
                     <button
                       type="button"
@@ -2149,8 +2190,14 @@ export default function App() {
 
       {/* Fiber LSP Settings Modal */}
       {showSettings && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-5 sm:p-6 space-y-4">
+        <div
+          onClick={() => setShowSettings(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-4 sm:p-6 space-y-4"
+          >
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-sm flex items-center gap-2">
                 <Wallet className="w-4 h-4 text-emerald-400" />
@@ -2176,7 +2223,7 @@ export default function App() {
                   <div className="font-mono text-[10px] text-zinc-400 truncate">
                     Node: {lspPublicStatus.public_node_id}
                   </div>
-                  <div className="pt-1.5 border-t border-emerald-500/20 flex items-center justify-between font-mono text-[11px]">
+                  <div className="pt-1.5 border-t border-emerald-500/20 flex flex-wrap items-center justify-between gap-1.5 font-mono text-[11px]">
                     <span className="text-zinc-300">
                       Channels: <strong className="text-emerald-300">{nodeStatus.channelCount}</strong>
                     </span>
@@ -2299,7 +2346,7 @@ export default function App() {
                     step="50"
                     value={depositAmountCkb}
                     onChange={(e) => setDepositAmountCkb(e.target.value)}
-                    className="w-28 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono"
+                    className="w-24 sm:w-28 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono"
                   />
                   <button
                     onClick={handleDepositAndOpenChannel}
