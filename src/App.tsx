@@ -502,9 +502,15 @@ export default function App() {
         })
       }
     } catch (err) {
-      setErrorBanner(
-        `Deposit / Open Channel failed: ${err instanceof Error ? err.message : String(err)}`,
-      )
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null
+            ? ((err as { message?: string; reason?: string }).message ||
+                (err as { reason?: string }).reason ||
+                JSON.stringify(err))
+            : String(err)
+      setErrorBanner(`Deposit / Open Channel failed: ${errMsg}`)
     } finally {
       setDepositing(false)
       setConfirmingChannel(false)
