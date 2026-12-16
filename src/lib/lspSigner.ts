@@ -920,7 +920,47 @@ export class LspSignerManager {
       witnesses: rawTx.witnesses,
     })
 
+    // Mask non-user inputs (e.g. LSP dual-funding inputs) with a temporary non-zero WitnessArgs
+    // so Lumos-based secp256k1 wallets (UTXO Global / OKX) skip LSP's input group and only sign
+    // the user's own inputs. Other lock groups' witnesses are excluded from CKB sighash_all.
+    const maskedWitnessIndexes = new Map<number, `0x${string}`>()
+    const dummySealedWitness = ccc.hexFrom(
+      ccc.WitnessArgs.from({ lock: '0x' + '11'.repeat(65) }).toBytes(),
+    )
+    for (let idx = 0; idx < cccTx.inputs.length; idx++) {
+      try {
+        const cell = await cccTx.inputs[idx].getCell(opts.cccSigner.client)
+        if (!cell.cellOutput.lock.eq(addrObj.script)) {
+          const orig: `0x${string}` = cccTx.witnesses[idx] ?? '0x'
+          let needsMask = orig === '0x'
+          if (!needsMask) {
+            try {
+              const wa = ccc.WitnessArgs.fromBytes(orig)
+              needsMask = !wa.lock || wa.lock === '0x' || /^0x0+$/.test(wa.lock)
+            } catch {
+              needsMask = /^0x0+$/.test(orig)
+            }
+          }
+          if (needsMask) {
+            maskedWitnessIndexes.set(idx, orig)
+            while (cccTx.witnesses.length <= idx) {
+              cccTx.witnesses.push('0x')
+            }
+            cccTx.witnesses[idx] = dummySealedWitness
+          }
+        }
+      } catch {
+        // ignore if cell lookup fails
+      }
+    }
+
     const signedTx = await opts.cccSigner.signTransaction(cccTx)
+    // Restore LSP's original witness placeholders before submitting to Fiber LSP
+    for (const [idx, orig] of maskedWitnessIndexes.entries()) {
+      if (idx < signedTx.witnesses.length) {
+        signedTx.witnesses[idx] = orig
+      }
+    }
     const signedTxJson = {
       version: '0x' + signedTx.version.toString(16),
       cell_deps: signedTx.cellDeps.map((d) => ({
