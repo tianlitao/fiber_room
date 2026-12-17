@@ -3,6 +3,7 @@
 **Pay-to-Enter, End-to-End Encrypted Group Chat powered by Nervos CKB & Fiber Network Hosted LSP (`v0.11.0-rc2`).**
 
 > **Live Hosted Demo (PWA, Desktop & Mobile):** https://fiber-room.pages.dev  
+> **Demo Video (End-to-End Live Walkthrough):** https://youtu.be/xUWO0LMZE2U  
 > **Live Fiber Hosted LSP (`fnn v0.11.0-rc2`, Testnet):** `https://fiber-lsp.nervos.eu.cc`  
 > **Zero Mocked Steps:** Every channel deposit, ticket unlock, `0.1 CKB` micro-tip, `@member` transfer, group red packet, and cooperative L1 channel close executes real non-custodial Fiber settlements on CKB Testnet.
 
